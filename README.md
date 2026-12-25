@@ -11,6 +11,14 @@ selection box: no menus, toolbar, tray icon or notifications.
 Drag a box and release the mouse to take the screenshot. Hold **Ctrl** while
 releasing to copy instead of save. **Esc** or right-click cancels.
 
+**While dragging:** everything outside the box is dimmed.
+
+![Dragging a selection box over a window while the rest of the screen is dimmed](images/selecting.png)
+
+**The result:** only what was inside the box.
+
+![The saved screenshot, containing just the selected area](images/result.png)
+
 ## Requirements
 
 - KDE Plasma 6 on **X11** (Wayland is not supported)
