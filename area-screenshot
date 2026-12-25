@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""macOS-style screenshots and screen recording for X11.
+"""macOS-style screenshots and screen recording for KDE Plasma.
 
 Usage: area-screenshot [--full] [--clipboard]
        area-screenshot --toolbar      (again while recording: stop)
@@ -15,28 +15,56 @@ A thumbnail then appears in the corner: click to open the picture, drag it into
 another app, or swipe it right to dismiss it.
 """
 import ctypes, glob, os, shutil, signal, socket, subprocess, sys, tempfile, time
-os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"   # work in real pixels
-os.environ["QT_QPA_PLATFORM"] = "xcb"
-from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QMimeData,
-                            QParallelAnimationGroup, QPoint, QPropertyAnimation, QRect, QRectF,
-                            QSettings, QSize, QSocketNotifier, QStandardPaths, Qt, QTimer, QUrl)
+WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY")) and os.environ.get("XDG_SESSION_TYPE") != "x11"
+os.environ["QT_QPA_PLATFORM"] = "wayland" if WAYLAND else "xcb"
+if not WAYLAND:
+    os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"       # work in real pixels
+from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QMimeData, QPoint,
+                            QPointF, QRect, QRectF, QSettings, QSize, QSocketNotifier, QStandardPaths, Qt,
+                            QTimer, QUrl, QVariantAnimation)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QDrag, QFont, QFontMetrics,
-                           QGuiApplication, QIcon, QPainter, QPen, QPixmap, QPolygonF, QRegion)
+                           QGuiApplication, QIcon, QMouseEvent, QPainter, QPen, QPixmap, QPolygonF,
+                           QRegion, QTransform)
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QPushButton, QSystemTrayIcon,
                                QToolButton, QVBoxLayout, QLabel, QWidget)
+if WAYLAND:
+    here = os.path.dirname(os.path.realpath(__file__))
+    sys.path += [here, os.path.join(here, "../share/area-screenshot")]
+    sys.dont_write_bytecode = True
+    import kwin
+Unsupported = kwin.Unsupported if WAYLAND else ()
 
 MIN = 4                 # ignore accidental clicks
 THUMB_SECONDS = 5
+OPEN_SECONDS = 5        # on Wayland, Qt first asks KWin to let the opened app come to the front
 DROP_SECONDS = 30       # the receiving app fetches a dropped picture from us after the drop
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 SOCKET = os.path.join(RUNTIME, "area-screenshot.sock")
 REC_SOCKET = os.path.join(RUNTIME, "area-screenshot-rec.sock")
 FPS = 60
 SOUND = "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga"
-FLOATING = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint
+FLOATING = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+if not WAYLAND:
+    FLOATING |= Qt.BypassWindowManagerHint
 
 
-# ---------------------------------------------------------------- X11 queries
+# ---------------------------------------------------------------- the desktop
+
+class Wayland:
+    """Pictures and windows, from KWin. X11 below has the same methods."""
+
+    def composited(self):
+        return True
+
+    def screen(self):
+        return kwin.active_screen()
+
+    def picture(self, screen):
+        return kwin.screen_picture(screen)
+
+    def windows(self):
+        return kwin.windows()
+
 
 class X11:
     """The few things Qt doesn't expose: the window list and the compositor."""
@@ -75,8 +103,14 @@ class X11:
     def composited(self):
         return bool(self.x.XGetSelectionOwner(self.d, self.atom("_NET_WM_CM_S0")))
 
+    def screen(self):
+        return QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+
+    def picture(self, screen):
+        return screen.grabWindow(0)
+
     def windows(self):
-        """Visible windows as rectangles including their frames, topmost first."""
+        """Visible windows as (rectangle with its frame, None), topmost first."""
         out, desktop = [], (self.prop(self.root, "_NET_CURRENT_DESKTOP") or [0])[0]
         hidden = self.atom("_NET_WM_STATE_HIDDEN")
         for win in reversed(self.prop(self.root, "_NET_CLIENT_LIST_STACKING")):
@@ -94,7 +128,39 @@ class X11:
                 if len(e) == 4:
                     left, right, top, bottom = (sign * v for v in e)
                     rect.adjust(-left, -top, right, bottom)
-            out.append(rect)
+            out.append((rect, None))
+        return out
+
+
+class Shot:
+    """A picture of the screens, each in its own resolution."""
+
+    def __init__(self, desk, screens):
+        self.parts = [(s.geometry(), desk.picture(s)) for s in screens]
+
+    def draw(self, q, area, origin):
+        """Paint an area of the desktop; origin is where the painter's 0,0 is."""
+        if len(self.parts) > 1:
+            q.fillRect(area.translated(-origin), Qt.black)      # screens of different sizes leave gaps
+        for geo, pm in self.parts:
+            r, k = area & geo, pm.devicePixelRatio()
+            if not r.isEmpty():
+                at = r.topLeft() - geo.topLeft()
+                q.drawPixmap(QRectF(r.translated(-origin)), pm,
+                             QRectF(at.x() * k, at.y() * k, r.width() * k, r.height() * k))
+
+    def crop(self, area):
+        for geo, pm in self.parts:
+            if geo.contains(area):
+                at, k = area.topLeft() - geo.topLeft(), pm.devicePixelRatio()
+                return pm.copy(*(round(v * k) for v in (at.x(), at.y(), area.width(), area.height())))
+        k = max(pm.devicePixelRatio() for _, pm in self.parts)
+        out = QPixmap(round(area.width() * k), round(area.height() * k))
+        out.setDevicePixelRatio(k)
+        out.fill(Qt.black)
+        q = QPainter(out)
+        self.draw(q, area, area.topLeft())
+        q.end()
         return out
 
 
@@ -136,16 +202,66 @@ def camera_cursor():
     return QCursor(pm, 18, 16)
 
 
-class FullScreen(QWidget):
-    """A window over every screen that takes the keyboard."""
+class Pane(QWidget):
+    """Wayland windows can't span screens, so each further screen gets one of these."""
 
-    def __init__(self, geo):
+    def __init__(self, owner, screen):
         super().__init__(None, FLOATING)
-        self.tries = 0
+        self.owner, self.place = owner, screen
+        self.offset = screen.geometry().topLeft() - owner.origin
         self.setMouseTracking(True)
-        self.setGeometry(geo)
+
+    def shifted(self, e):
+        return QMouseEvent(e.type(), e.position() + QPointF(self.offset), e.globalPosition(), e.button(),
+                           e.buttons(), e.modifiers())
+
+    def enterEvent(self, e):
+        self.owner.entered(e.position().toPoint() + self.offset)
+
+    def mousePressEvent(self, e):
+        self.owner.mousePressEvent(self.shifted(e))
+
+    def mouseMoveEvent(self, e):
+        self.owner.mouseMoveEvent(self.shifted(e))
+
+    def mouseReleaseEvent(self, e):
+        self.owner.mouseReleaseEvent(self.shifted(e))
+
+    def paintEvent(self, e):
+        q = QPainter(self)
+        q.translate(-self.offset)
+        self.owner.draw(q, e.rect().translated(self.offset))
+
+
+class FullScreen(QWidget):
+    """A window over every screen that takes the keyboard.
+
+    Its coordinates start at `origin` on the desktop, and `bounds` is the whole desktop in them.
+    """
+
+    def __init__(self, main):
+        super().__init__(None, FLOATING)
+        desktop_area = main.virtualGeometry()
+        area = main.geometry() if WAYLAND else desktop_area
+        self.main, self.origin, self.tries = main, area.topLeft(), 0
+        self.bounds = desktop_area.translated(-self.origin)
+        self.screens = [s.geometry().translated(-self.origin) for s in QApplication.screens()]
+        # Only X11 tells where the mouse is before it enters the window.
+        self.last = QPoint(-9999, -9999) if WAYLAND else QCursor.pos() - self.origin
+        self.setMouseTracking(True)
+        self.setGeometry(area)
+        self.panes = [Pane(self, s) for s in QApplication.screens() if WAYLAND and s.name() != main.name()]
 
     def begin(self):
+        if WAYLAND:
+            for w, screen in [(self, self.main)] + [(p, p.place) for p in self.panes]:
+                w.setAttribute(Qt.WA_TranslucentBackground, self.testAttribute(Qt.WA_TranslucentBackground))
+                w.winId()                       # creates the window, still hidden
+                w.windowHandle().setScreen(screen)
+                kwin.layer(w.windowHandle(), kwin.TOP | kwin.BOTTOM | kwin.LEFT | kwin.RIGHT,
+                           keyboard=int(w is self))
+                w.show()
+            return
         self.show()
         self.raise_()
         self.grab_input()
@@ -159,18 +275,49 @@ class FullScreen(QWidget):
             QTimer.singleShot(60, self.grab_input)
 
     def leave(self):
-        self.windowHandle().setKeyboardGrabEnabled(False)
+        if not WAYLAND:
+            self.windowHandle().setKeyboardGrabEnabled(False)
         self.tries = 99
-        self.hide()
+        for w in (self, *self.panes):
+            w.hide()
+
+    def local(self, windows):
+        return [(r.translated(-self.origin) & self.bounds, window) for r, window in windows]
+
+    def screen_at(self, p):
+        """The screen around a point, in this window's coordinates."""
+        return next((r for r in self.screens if r.contains(p)), self.main.geometry().translated(-self.origin))
+
+    def setCursor(self, cursor):
+        for w in (super(), *self.panes):
+            w.setCursor(cursor)
+
+    def update(self, *area):
+        super().update(*area)
+        for p in self.panes:
+            p.update(*(r.translated(-p.offset) for r in area))
+
+    def enterEvent(self, e):
+        if WAYLAND:
+            self.entered(e.position().toPoint())
+
+    def paintEvent(self, e):
+        self.draw(QPainter(self), e.rect())
+
+
+def modifiers(e, down):
+    """The modifier keys held after a key event, which itself reports those before it."""
+    key = {Qt.Key_Shift: Qt.ShiftModifier, Qt.Key_Alt: Qt.AltModifier,
+           Qt.Key_Control: Qt.ControlModifier}.get(e.key(), Qt.NoModifier)
+    return e.modifiers() | key if down else e.modifiers() & ~key
 
 
 class Overlay(FullScreen):
-    def __init__(self, shot, geo, windows, done):
-        super().__init__(geo)
-        self.shot, self.done = shot, done
-        self.windows = [r.translated(-geo.topLeft()) & QRect(QPoint(), geo.size()) for r in windows]
+    def __init__(self, main, shot, windows, done):
+        super().__init__(main)
+        self.shot, self.done, self.windows, self.window = shot, done, self.local(windows), None
         self.sel, self.dragging, self.picking = QRect(), False, False
-        self.start = self.cur = self.last = QCursor.pos() - geo.topLeft()
+        self.start = self.cur = self.last
         self.space, self.axis = False, None
         # Shift may still be down from the shortcut itself: ignore it until released.
         self.fresh_mods = False
@@ -181,13 +328,17 @@ class Overlay(FullScreen):
         self.setAttribute(Qt.WA_OpaquePaintEvent)
         self.setCursor(self.cross)
 
+    def entered(self, p):
+        if not self.dragging:
+            self.track(p, QGuiApplication.queryKeyboardModifiers())
+
     def track(self, p, mods):
         """Update the box for the mouse at p, with the same modifier keys as macOS."""
         d, self.last = p - self.last, p
         if not mods & (Qt.ShiftModifier | Qt.AltModifier):
             self.fresh_mods = True
         if self.picking:
-            self.sel = next((r for r in self.windows if r.contains(p)), QRect())
+            self.sel, self.window = next((w for w in self.windows if w[0].contains(p)), (QRect(), None))
         elif self.dragging:
             if self.space:
                 self.start, self.cur = self.start + d, self.cur + d
@@ -201,7 +352,7 @@ class Overlay(FullScreen):
             if self.fresh_mods and mods & Qt.AltModifier:
                 s = s * 2 - c
             self.sel = QRect(min(s.x(), c.x()), min(s.y(), c.y()),
-                             abs(c.x() - s.x()), abs(c.y() - s.y())) & self.rect()
+                             abs(c.x() - s.x()), abs(c.y() - s.y())) & self.bounds
         self.refresh()
 
     def refresh(self):
@@ -214,14 +365,14 @@ class Overlay(FullScreen):
         """Position before dragging, size while dragging, next to the crosshair."""
         if self.picking:
             return QRect(), ()
-        a, b = ((self.sel.width(), self.sel.height()) if self.dragging
-                else (self.last.x(), self.last.y()))
+        at, edge = self.last + self.origin, self.screen_at(self.last)
+        a, b = (self.sel.width(), self.sel.height()) if self.dragging else (at.x(), at.y())
         fm, lines = QFontMetrics(self.label_font), (str(a), str(b))
         w, h = max(fm.horizontalAdvance(t) for t in lines) + 2, fm.height() * 2
         x, y = self.last.x() + 12, self.last.y() + 10
-        if x + w > self.width():
+        if x + w > edge.right():
             x = self.last.x() - 12 - w
-        if y + h > self.height():
+        if y + h > edge.bottom():
             y = self.last.y() - 10 - h
         return QRect(x, y, w, h), lines
 
@@ -244,7 +395,15 @@ class Overlay(FullScreen):
         if self.sel.width() < MIN or self.sel.height() < MIN:
             self.sel = QRect()
             return self.refresh()
-        self.close_with(self.shot.copy(self.sel), e.modifiers())
+        self.close_with(self.capture(), e.modifiers())
+
+    def capture(self):
+        if self.window:
+            try:
+                return kwin.window_picture(self.window)
+            except Unsupported:
+                pass                            # it has just been closed
+        return self.shot.crop(self.sel.translated(self.origin))
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
@@ -254,20 +413,19 @@ class Overlay(FullScreen):
                 self.space = True
             else:
                 self.picking = not self.picking
-                self.sel = QRect()
+                self.sel, self.window = QRect(), None
                 self.setCursor(self.camera if self.picking else self.cross)
                 self.track(self.last, e.modifiers())
         else:
-            self.track(self.last, QGuiApplication.queryKeyboardModifiers())
+            self.track(self.last, modifiers(e, True))
 
     def keyReleaseEvent(self, e):
         if e.key() == Qt.Key_Space and not e.isAutoRepeat():
             self.space = False
-        self.track(self.last, QGuiApplication.queryKeyboardModifiers())
+        self.track(self.last, modifiers(e, False))
 
-    def paintEvent(self, e):
-        q = QPainter(self)
-        q.drawPixmap(e.rect(), self.shot, e.rect())
+    def draw(self, q, area):
+        self.shot.draw(q, area.translated(self.origin), self.origin)
         if not self.sel.isEmpty():
             if self.picking:
                 q.fillRect(self.sel, QColor(60, 130, 246, 90))
@@ -288,7 +446,7 @@ class Overlay(FullScreen):
 
     def close_with(self, img, mods=Qt.NoModifier):
         self.leave()
-        center = self.sel.center() + self.geometry().topLeft()
+        center = self.sel.center() + self.origin
         self.done(img, bool(mods & Qt.ControlModifier), center)
 
 
@@ -299,7 +457,7 @@ class Thumbnail(QWidget):
 
     def __init__(self, img, path, screen, shadow, closed, video=False):
         super().__init__(None, FLOATING | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
-        self.img, self.path, self.closed, self.video = img, path, closed, video
+        self.img, self.path, self.closed, self.video, self.place = img, path, closed, video, screen
         self.pad = 20 if shadow else 0
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground, shadow)
@@ -307,58 +465,91 @@ class Thumbnail(QWidget):
         area = screen.availableGeometry()
         full = screen.geometry().size()
         limit = QRect(0, 0, max(160, full.width() // 9), max(110, full.height() // 7)).size()
-        small = img.size()
+        small = img.deviceIndependentSize().toSize()
         if small.width() > limit.width() or small.height() > limit.height():
             small = small.scaled(limit, Qt.KeepAspectRatio)
-        self.small = img.scaled(small.expandedTo(QRect(0, 0, 1, 1).size()),
-                                Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        small = small.expandedTo(QSize(1, 1))
+        self.ratio, self.small = 0, None
+        self.spot = QRect(QPoint(), small)
         card = small.expandedTo(QRect(0, 0, 80, 56).size())   # tiny pictures sit on a small card
         self.card = QRect(self.pad, self.pad, card.width(), card.height())
         self.resize(card.width() + 2 * self.pad, card.height() + 2 * self.pad)
         margin = 20 - self.pad
         self.home = QPoint(area.right() + 1 - self.width() - margin,
                            area.bottom() + 1 - self.height() - margin)
-        self.away = self.home + QPoint(card.width() // 2 + 20, 0)
+        self.spot.moveCenter(self.card.center())
+        self.away = card.width() // 2 + 20
+        self.aside, self.fade, self.face = self.away, 0, None       # how far to the right, and how visible
         self.press, self.swiping, self.gone, self.anim = None, False, False, None
         self.timer = QTimer(self, singleShot=True, interval=THUMB_SECONDS * 1000)
         self.timer.timeout.connect(self.dismiss)
 
     def begin(self):
-        self.setWindowOpacity(0)
-        self.move(self.away)
+        self.put(self.away, 0)
+        if WAYLAND:                             # it reaches to the screen edge, and the card moves inside it
+            self.winId()
+            self.windowHandle().setScreen(self.place)
+            kwin.layer(self.windowHandle(), kwin.BOTTOM | kwin.RIGHT, over_panels=False)
         self.show()
-        self.slide(self.home, 1, 280)
+        self.slide(0, 1, 280)
         self.timer.start()
 
-    def slide(self, pos, opacity, ms, then=None):
-        self.anim = QParallelAnimationGroup(self)
-        for prop, end in ((b"pos", pos), (b"windowOpacity", opacity)):
-            a = QPropertyAnimation(self, prop, self.anim)
-            a.setDuration(ms)
-            a.setEndValue(end)
-            a.setEasingCurve(QEasingCurve.OutCubic)
-            self.anim.addAnimation(a)
+    def put(self, aside, fade):
+        self.aside, self.fade = aside, fade
+        if WAYLAND:
+            self.update()
+        else:
+            self.move(self.home + QPoint(round(aside), 0))
+            self.setWindowOpacity(fade)
+
+    def slide(self, aside, fade, ms, then=None):
+        a, f = self.aside, self.fade
+        self.anim = QVariantAnimation(self, startValue=0.0, endValue=1.0, duration=ms)
+        self.anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.anim.valueChanged.connect(lambda t: self.put(a + (aside - a) * t, f + (fade - f) * t))
         if then:
             self.anim.finished.connect(then)
         self.anim.start()
 
-    def dismiss(self):
+    def dismiss(self, linger=0):
         if not self.gone:
             self.gone = True
             self.timer.stop()
-            self.slide(self.pos() + self.away - self.home, 0, 220, lambda: self.vanish())
+            self.slide(self.aside + self.away, 0, 220, lambda: self.vanish(linger))
 
     def vanish(self, linger=0):
         self.gone = True
         self.timer.stop()
         if self.anim:
             self.anim.stop()
-        self.setWindowOpacity(0)
+        self.put(self.aside, 0)
         self.hide()
         self.closed(self, linger)
 
     def paintEvent(self, _):
+        self.fit()
+        if not WAYLAND:
+            return self.draw(QPainter(self))
+        if not self.face:
+            self.face = QPixmap(self.size() * self.ratio)
+            self.face.setDevicePixelRatio(self.ratio)
+            self.face.fill(Qt.transparent)
+            q = QPainter(self.face)
+            self.draw(q)
+            q.end()
         q = QPainter(self)
+        q.setOpacity(self.fade)
+        q.drawPixmap(QPointF(self.aside, 0), self.face)
+
+    def fit(self):
+        """Scale the picture for this window's real pixels, which are only known once it is shown."""
+        if self.ratio != self.devicePixelRatioF():
+            self.ratio, self.face = self.devicePixelRatioF(), None
+            self.small = self.img.scaled(self.spot.size() * self.ratio, Qt.IgnoreAspectRatio,
+                                         Qt.SmoothTransformation)
+            self.small.setDevicePixelRatio(self.ratio)
+
+    def draw(self, q):
         q.setRenderHint(QPainter.Antialiasing)
         radius = 7 if self.pad else 0
         q.setPen(Qt.NoPen)
@@ -367,13 +558,13 @@ class Thumbnail(QWidget):
             q.drawRoundedRect(self.card.adjusted(-i, -i + 4, i, i + 3), radius + i, radius + i)
         q.setBrush(QColor(238, 238, 240))
         q.drawRoundedRect(self.card, radius, radius)
-        spot = self.small.rect()
-        spot.moveCenter(self.card.center())
-        brush = QBrush(self.small)
-        q.setBrushOrigin(spot.topLeft())
+        picture = QPixmap(self.small)
+        picture.setDevicePixelRatio(1)
+        brush = QBrush(picture)
+        brush.setTransform(QTransform.fromTranslate(self.spot.x(), self.spot.y()).scale(1 / self.ratio, 1 / self.ratio))
         q.setBrush(brush)
-        r = radius if spot.size() == self.card.size() else 0
-        q.drawRoundedRect(spot, r, r)
+        r = radius if self.spot.size() == self.card.size() else 0
+        q.drawRoundedRect(self.spot, r, r)
         q.setBrush(Qt.NoBrush)
         q.setPen(QPen(QColor(0, 0, 0, 70), 1))
         q.drawRoundedRect(QRectF(self.card).adjusted(-.5, -.5, .5, .5), radius, radius)
@@ -404,7 +595,7 @@ class Thumbnail(QWidget):
             return
         d = e.globalPosition().toPoint() - self.press
         if self.swiping:
-            self.move(self.home + QPoint(max(0, d.x()), 0))
+            self.put(max(0, d.x()), 1)
         elif d.manhattanLength() >= 10:
             if d.x() > 0 and abs(d.y()) < d.x():
                 self.swiping = True
@@ -420,11 +611,11 @@ class Thumbnail(QWidget):
         moved, self.press = e.globalPosition().toPoint() - self.press, None
         if not self.swiping:
             QDesktopServices.openUrl(QUrl.fromLocalFile(self.file()))
-            self.dismiss()
+            self.dismiss(OPEN_SECONDS if WAYLAND else 0)
         elif moved.x() > 30:
             self.dismiss()
         else:
-            self.slide(self.home, 1, 150)
+            self.slide(0, 1, 150)
             self.timer.start()
 
     def wheelEvent(self, e):
@@ -448,15 +639,15 @@ class Thumbnail(QWidget):
         drag = QDrag(self)
         drag.setMimeData(mime)
         drag.setPixmap(self.small)
-        drag.setHotSpot(self.small.rect().center())
-        self.setWindowOpacity(.35)
+        drag.setHotSpot(QPoint(self.spot.width() // 2, self.spot.height() // 2))
+        self.put(self.aside, .35)
         dropped = drag.exec(Qt.CopyAction) != Qt.IgnoreAction
         if self.gone:
             return
         if dropped:
             self.vanish(DROP_SECONDS)
         else:
-            self.setWindowOpacity(1)
+            self.put(self.aside, 1)
             self.timer.start()
 
 
@@ -490,7 +681,12 @@ def save(img, folder):
 def notify(text):
     print(text, file=sys.stderr)
     if shutil.which("notify-send"):
-        subprocess.Popen(["notify-send", "-i", "camera-video", "Screen recording", text])
+        subprocess.Popen(["notify-send", "-i", "camera-photo", "Screenshot", text])
+
+
+def failed(why):
+    notify(str(why))
+    QApplication.exit(1)
 
 
 def shutter():
@@ -550,8 +746,8 @@ def clear_old_thumbnail():
 
 
 class Session:
-    def __init__(self, app, x11):
-        self.app, self.x11 = app, x11
+    def __init__(self, app, desk):
+        self.app, self.desk = app, desk
         self.thumbs, self.lingering, self.owns_clipboard, self.listener = [], [], False, None
 
     def deliver(self, shots, to_clip):
@@ -573,13 +769,20 @@ class Session:
         self.present(done)
 
     def present(self, items, video=False):
-        shadow = self.x11.composited()
+        shadow = self.desk.composited()
         self.thumbs = [Thumbnail(*item, shadow, self.closed, video) for item in items]
         self.listener = Listener(SOCKET, self.asked_to_leave)
         for t in self.thumbs:
             t.begin()
 
     def copy(self, img):
+        if WAYLAND:         # only the active window may use the clipboard, and we may have none
+            if shutil.which("wl-copy"):
+                subprocess.run(["wl-copy", "--type", "image/png"], input=png(img).data(),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                notify("Install wl-clipboard to copy pictures.")
+            return
         # On X11 the copying program must stay alive (invisibly) until something else is copied.
         mime = QMimeData()
         mime.setData("image/png", png(img))
@@ -660,11 +863,10 @@ def mode_icon(mode, color):
 class Toolbar(FullScreen):
     """The Command-Shift-5 controls, over the live screen."""
 
-    def __init__(self, geo, screen, windows, backdrop, done):
-        super().__init__(geo)
-        self.done, self.backdrop = done, backdrop
-        self.windows = [r.translated(-geo.topLeft()) & QRect(QPoint(), geo.size()) for r in windows]
-        self.here = screen.geometry().translated(-geo.topLeft())
+    def __init__(self, main, windows, backdrop, done):
+        super().__init__(main)
+        self.done, self.backdrop, self.windows, self.window = done, backdrop, self.local(windows), None
+        self.here = main.geometry().translated(-self.origin)
         self.config = QSettings("area-screenshot", "area-screenshot")
         self.choice = {}
         for key, _, values in OPTIONS:
@@ -676,7 +878,8 @@ class Toolbar(FullScreen):
         sel = self.config.value("selection")
         middle = QRect(0, 0, self.here.width() // 2, self.here.height() // 2)
         middle.moveCenter(self.here.center())
-        self.sel = sel if isinstance(sel, QRect) and self.rect().contains(sel) and sel.width() > 20 else middle
+        sel = sel.translated(-self.origin) if isinstance(sel, QRect) else QRect()
+        self.sel = sel if self.bounds.contains(sel) and sel.width() > 20 else middle
         self.grip, self.press, self.orig, self.over = None, QPoint(), QRect(), QRect()
         if backdrop is None:
             self.setAttribute(Qt.WA_TranslucentBackground)
@@ -771,7 +974,7 @@ class Toolbar(FullScreen):
         self.panel.move(self.here.center().x() - self.panel.width() // 2,
                         self.here.bottom() - self.panel.height() - 90)
         self.menu.hide()
-        self.hover(self.mapFromGlobal(QCursor.pos()))
+        self.hover(self.last)
         self.update()
 
     def handles(self):
@@ -791,22 +994,27 @@ class Toolbar(FullScreen):
             return "in"
         return ""
 
+    def entered(self, p):
+        if not self.grip:
+            self.hover(p)
+
     def hover(self, p):
+        self.last = p
         shapes = {"": Qt.CrossCursor, "in": Qt.OpenHandCursor, "l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor,
                   "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor, "lt": Qt.SizeFDiagCursor, "rb": Qt.SizeFDiagCursor,
                   "rt": Qt.SizeBDiagCursor, "lb": Qt.SizeBDiagCursor}
         if self.mode.endswith("area"):
             return self.setCursor(shapes[self.hit(p)])
         self.setCursor(Qt.PointingHandCursor if self.mode == "rec-screen" else self.camera)
-        over = QRect()
+        over, window = QRect(), None
         if self.mode == "window":
-            over = next((r for r in self.windows if r.contains(p)), QRect())
-        if over != self.over:
-            self.over = over
+            over, window = next((w for w in self.windows if w[0].contains(p)), (over, window))
+        if (over, window) != (self.over, self.window):
+            self.over, self.window = over, window
             self.update()
 
     def mousePressEvent(self, e):
-        p = e.position().toPoint()
+        p = self.last = e.position().toPoint()
         if e.button() == Qt.RightButton:
             return self.cancel()
         if e.button() != Qt.LeftButton:
@@ -819,7 +1027,7 @@ class Toolbar(FullScreen):
                 self.setCursor(Qt.ClosedHandCursor)
         elif self.mode == "window":
             if not self.over.isEmpty():
-                self.finish(self.over)
+                self.finish(self.over, self.window)
         else:
             self.accept()
 
@@ -830,8 +1038,9 @@ class Toolbar(FullScreen):
         o, d = self.orig, p - self.press
         if self.grip == "in":
             r = o.translated(d)
-            r.moveLeft(max(0, min(r.x(), self.width() - r.width())))
-            r.moveTop(max(0, min(r.y(), self.height() - r.height())))
+            b = self.bounds
+            r.moveLeft(max(b.x(), min(r.x(), b.x() + b.width() - r.width())))
+            r.moveTop(max(b.y(), min(r.y(), b.y() + b.height() - r.height())))
             self.sel = r
         else:
             if self.grip == "new":
@@ -842,7 +1051,7 @@ class Toolbar(FullScreen):
                 x2 += d.x() * ("r" in self.grip)
                 y1 += d.y() * ("t" in self.grip)
                 y2 += d.y() * ("b" in self.grip)
-            self.sel = QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)) & self.rect()
+            self.sel = QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)) & self.bounds
         self.update()
 
     def mouseReleaseEvent(self, e):
@@ -859,12 +1068,11 @@ class Toolbar(FullScreen):
         elif e.key() in (Qt.Key_Return, Qt.Key_Enter):
             self.accept()
 
-    def paintEvent(self, _):
-        q = QPainter(self)
+    def draw(self, q, area):
         if self.backdrop:
-            q.drawPixmap(0, 0, self.backdrop)
+            self.backdrop.draw(q, area.translated(self.origin), self.origin)
         if self.mode.endswith("area"):
-            for r in QRegion(self.rect()) - QRegion(self.sel):
+            for r in QRegion(area) - QRegion(self.sel):
                 q.fillRect(r, QColor(0, 0, 0, 95))
             q.fillRect(self.sel, QColor(0, 0, 0, 1))
             q.setPen(QPen(QColor(255, 255, 255, 235), 1, Qt.DashLine))
@@ -881,17 +1089,16 @@ class Toolbar(FullScreen):
         if self.mode.endswith("area"):
             self.finish(self.sel)
         elif self.mode != "window":
-            screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
-            self.finish(screen.geometry().translated(-self.geometry().topLeft()))
+            self.finish(self.screen_at(self.last))
 
-    def finish(self, rect):
-        self.config.setValue("selection", self.sel)
+    def finish(self, rect, window=None):
+        self.config.setValue("selection", self.sel.translated(self.origin))
         self.leave()
-        self.done(self.mode, rect.translated(self.geometry().topLeft()), self.choice)
+        self.done(self.mode, rect.translated(self.origin), self.choice, window)
 
     def cancel(self):
         self.leave()
-        self.done(None, None, None)
+        self.done(None, None, None, None)
 
 
 class Countdown(QWidget):
@@ -900,7 +1107,12 @@ class Countdown(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.left, self.then = seconds, then
         self.resize(130, 130)
-        self.move(screen.geometry().center() - self.rect().center())
+        if WAYLAND:                             # without anchors, it is centered
+            self.winId()
+            self.windowHandle().setScreen(screen)
+            kwin.layer(self.windowHandle())
+        else:
+            self.move(screen.geometry().center() - self.rect().center())
         self.timer = QTimer(self, interval=1000)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
@@ -911,7 +1123,6 @@ class Countdown(QWidget):
         self.update()
         if not self.left:
             self.timer.stop()
-            self.setWindowOpacity(0)
             self.hide()
             QTimer.singleShot(90, self.then)
 
@@ -935,6 +1146,23 @@ ENCODERS = (("h264_nvenc", ["-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", 
             ("libopenh264", ["-b:v", "12M"]), ("mpeg4", ["-q:v", "3"]))
 
 
+# On Wayland the picture comes from PipeWire, so GStreamer records it: encoder, picture format.
+GST_ENCODERS = ((["nvh264enc", "preset=p4", "rc-mode=vbr", "const-quality=21", "gop-size=120"], "NV12"),
+                (["x264enc", "speed-preset=veryfast", "pass=quant", "quantizer=20", "key-int-max=120"], "NV12"),
+                (["vah264enc"], "NV12"),
+                (["openh264enc", "bitrate=16000000", "gop-size=120"], "I420"))
+
+
+def pick_gst_encoder(width, height):
+    for encoder, fmt in GST_ENCODERS:
+        test = ["gst-launch-1.0", "-q", "videotestsrc", "num-buffers=2", "!",
+                f"video/x-raw,format={fmt},width={width},height={height},framerate=60/1", "!", *encoder, "!", "fakesink"]
+        if subprocess.run(test, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0:
+            return encoder, fmt
+    return None
+
+
 def pick_encoder(size):
     """The first encoder that really works here, at the size to be recorded."""
     for name, args in ENCODERS:
@@ -948,48 +1176,51 @@ def pick_encoder(size):
 class Frame(QWidget):
     """A thin outline just outside the recorded area."""
 
-    def __init__(self, area):
+    def __init__(self, area, screen):
         super().__init__(None, FLOATING | Qt.Tool | Qt.WindowTransparentForInput)
         self.setGeometry(area.adjusted(-3, -3, 3, 3))
+        if WAYLAND:
+            self.setAttribute(Qt.WA_TranslucentBackground)
+            self.winId()
+            self.windowHandle().setScreen(screen)
+            at = self.geometry().topLeft() - screen.geometry().topLeft()
+            kwin.layer(self.windowHandle(), kwin.TOP | kwin.LEFT, (at.x(), at.y(), 0, 0))
+            return self.show()
         self.setStyleSheet("background: #e5484d;")
         self.setMask(QRegion(self.rect()) - QRegion(self.rect().adjusted(3, 3, -3, -3)))
         self.show()
 
+    def paintEvent(self, e):
+        if not WAYLAND:
+            return super().paintEvent(e)
+        q = QPainter(self)
+        for r in QRegion(self.rect()) - QRegion(self.rect().adjusted(3, 3, -3, -3)):
+            q.fillRect(r, QColor("#e5484d"))
+
 
 class Recorder:
     def __init__(self, session, area, screen, whole, choice):
-        self.session, self.screen, self.frame, self.proc = session, screen, None, None
+        self.session, self.screen, self.frame, self.proc, self.cast = session, screen, None, None, None
         self.stopping = False
         area = area & screen.geometry()         # one screen, and even sizes for the video format
         area.setWidth(max(2, area.width() // 2 * 2))
         area.setHeight(max(2, area.height() // 2 * 2))
-        size = f"{area.width()}x{area.height()}"
-        encoder = pick_encoder(size) if shutil.which("ffmpeg") else None
-        if not encoder:
-            notify("Install ffmpeg to record the screen.")
-            return session.app.exit(1)
         self.path = free_path(desktop(), "Screen Recording", ".mp4")
         self.part = part_of(self.path)
         sound = {"mic": "@DEFAULT_SOURCE@", "system": "@DEFAULT_MONITOR@"}.get(choice["sound"])
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
-        if sound:
-            cmd += ["-thread_queue_size", "1024", "-f", "pulse", "-i", sound]
-        cmd += ["-thread_queue_size", "64", "-f", "x11grab", "-framerate", str(FPS),
-                "-draw_mouse", str(int(choice["pointer"] == "show")), "-video_size", size,
-                "-i", f"{os.environ['DISPLAY']}+{area.x()},{area.y()}",
-                "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", *encoder]
-        if sound:
-            cmd += ["-c:a", "aac", "-b:a", "160k"]
+        try:
+            cmd = (self.gstreamer if WAYLAND else self.ffmpeg)(area, whole, sound, choice["pointer"] == "show")
+        except Unsupported as e:
+            return failed(e)
+        if not cmd:
+            return failed("Install ffmpeg and gst-plugin-pipewire to record the screen." if WAYLAND
+                          else "Install ffmpeg to record the screen.")
         self.log = tempfile.TemporaryFile()
-        # If this program dies, so does ffmpeg.
-        # Written out every second, so a crash loses next to nothing.
-        self.proc = subprocess.Popen([*cmd, "-cluster_time_limit", "1000", "-flush_packets", "1", self.part],
-                                     stdin=subprocess.PIPE,
-                                     stdout=subprocess.DEVNULL, stderr=self.log,
+        # If this program dies, so does the recording program.
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.log,
                                      preexec_fn=lambda: ctypes.CDLL(None).prctl(1, signal.SIGTERM))
         if not whole:
-            self.frame = Frame(area)
+            self.frame = Frame(area, screen)
         self.tray = QSystemTrayIcon(stop_icon())
         self.tray.setToolTip("Recording the screen. Click to stop.")
         self.tray.activated.connect(self.stop)
@@ -999,12 +1230,56 @@ class Recorder:
         self.watch.timeout.connect(self.check)
         self.watch.start()
 
+    def ffmpeg(self, area, whole, sound, pointer):
+        size = f"{area.width()}x{area.height()}"
+        encoder = pick_encoder(size) if shutil.which("ffmpeg") else None
+        if not encoder:
+            return None
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+        if sound:
+            cmd += ["-thread_queue_size", "1024", "-f", "pulse", "-i", sound]
+        cmd += ["-thread_queue_size", "64", "-f", "x11grab", "-framerate", str(FPS),
+                "-draw_mouse", str(int(pointer)), "-video_size", size,
+                "-i", f"{os.environ['DISPLAY']}+{area.x()},{area.y()}",
+                "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", *encoder]
+        if sound:
+            cmd += ["-c:a", "flac"]
+        # Written out every second, so a crash loses next to nothing.
+        return [*cmd, "-cluster_time_limit", "1000", "-flush_packets", "1", self.part]
+
+    def gstreamer(self, area, whole, sound, pointer):
+        k = kwin.screen_picture(self.screen).devicePixelRatio()     # Qt rounds 1.5 up to 2 here
+        width, height = (max(2, round(v * k) // 2 * 2) for v in (area.width(), area.height()))
+        have = shutil.which("gst-launch-1.0") and shutil.which("ffmpeg") and not subprocess.run(
+            ["gst-inspect-1.0", "--exists", "pipewiresrc"]).returncode
+        found = pick_gst_encoder(width, height) if have else None
+        if not found:
+            return None
+        encoder, fmt = found
+        self.cast = kwin.Screencast(None if whole else area, self.screen.name(), pointer)
+        # KWin only sends a picture when something changes; keepalive and videorate fill the gaps.
+        cmd = ["gst-launch-1.0", "-q", "-e", "matroskamux", "name=file", "!", "filesink", "buffer-mode=unbuffered",
+               "location=" + self.part,
+               "pipewiresrc", f"target-object={self.cast.serial}", "do-timestamp=true", "keepalive-time=100",
+               "resend-last=true", "!", "queue", "!", "videorate", "!", f"video/x-raw,framerate={FPS}/1", "!",
+               "videoconvertscale", "n-threads=4", "!",
+               f"video/x-raw,format={fmt},width={width},height={height},colorimetry=bt709", "!", "queue", "!",
+               *encoder, "!", "h264parse", "!", "queue", "!", "file."]
+        if sound:
+            cmd += ["pulsesrc", "device=" + sound, "!", "queue", "!", "audioconvert", "!", "audioresample", "!",
+                    "flacenc", "!", "queue", "!", "file."]
+        return cmd
+
     def stop(self, *_):
         if not self.stopping:
             self.stopping = True
             self.tray.hide()
             if self.frame:
                 self.frame.hide()
+            if WAYLAND:
+                self.proc.send_signal(signal.SIGINT)
+                return
             try:
                 self.proc.stdin.write(b"q")
                 self.proc.stdin.flush()
@@ -1016,6 +1291,8 @@ class Recorder:
             return
         self.watch.stop()
         self.stop()
+        if self.cast:
+            self.cast.close()
         frame, finished = QPixmap(), finish_recording(self.part, self.path)
         self.listener.close()
         if finished:
@@ -1025,8 +1302,7 @@ class Recorder:
         if frame.isNull():
             self.log.seek(0)
             why = self.log.read().decode(errors="replace").strip().splitlines()
-            notify("The recording failed. " + (why[-1] if why else ""))
-            return self.session.app.exit(1)
+            return failed("The recording failed. " + (why[-1] if why else ""))
         self.session.present([(frame, self.path, self.screen)], video=True)
 
 
@@ -1051,11 +1327,11 @@ def part_of(path):
 
 
 def finish_recording(part, path):
-    """Repack a recording as MP4, without encoding it again."""
+    """Repack a recording as MP4, without encoding the picture again."""
     if not os.path.exists(part):
         return False
-    done = subprocess.run(["ffmpeg", "-loglevel", "quiet", "-n", "-i", part, "-c", "copy",
-                           "-movflags", "+faststart", path], stdin=subprocess.DEVNULL).returncode == 0
+    done = subprocess.run(["ffmpeg", "-loglevel", "quiet", "-n", "-i", part, "-c:v", "copy",
+                           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", path], stdin=subprocess.DEVNULL).returncode == 0
     if done:
         os.unlink(part)
     elif os.path.exists(path):
@@ -1071,35 +1347,28 @@ def rescue_recordings():
             finish_recording(part, path)
 
 
-def grab(area):
-    """A picture of part of the desktop, which may span several screens."""
-    shot = QPixmap(area.size())
-    shot.fill(Qt.black)
-    p = QPainter(shot)
-    for s in QApplication.screens():
-        p.drawPixmap(s.geometry().topLeft() - area.topLeft(), s.grabWindow(0))
-    p.end()
-    return shot
-
-
 def run_toolbar(app, session, lock):
     rescue_recordings()
-    geo = app.primaryScreen().virtualGeometry()
-    screen = app.screenAt(QCursor.pos()) or app.primaryScreen()
-    backdrop = None if session.x11.composited() else grab(geo)
+    desk, main = session.desk, session.desk.screen()
+    backdrop = None if desk.composited() else Shot(desk, app.screens())
 
-    def done(mode, rect, choice):
+    def done(mode, rect, choice, window):
         if mode is None:
             return app.quit()
-        where = app.screenAt(rect.center()) or screen
+        where = app.screenAt(rect.center()) or main
 
         def act():
             clear_old_thumbnail()
             lock.unlock()
             if mode.startswith("rec"):
                 session.recorder = Recorder(session, rect, where, mode == "rec-screen", choice)
-            else:
-                session.deliver([(grab(rect), where)], choice["save"] == "clipboard")
+                return
+            try:
+                picture = (kwin.window_picture(window) if window else
+                           Shot(desk, [s for s in app.screens() if s.geometry().intersects(rect)]).crop(rect))
+            except Unsupported as e:
+                return failed(e)
+            session.deliver([(picture, where)], choice["save"] == "clipboard")
 
         wait = int(choice["timer"])
         if wait:
@@ -1107,7 +1376,7 @@ def run_toolbar(app, session, lock):
         else:
             QTimer.singleShot(90, act)      # let the compositor draw a frame without the toolbar
 
-    bar = Toolbar(geo, screen, session.x11.windows(), backdrop, done)
+    bar = Toolbar(main, desk.windows(), backdrop, done)
     bar.begin()
     return app.exec()
 
@@ -1124,20 +1393,20 @@ def main():
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
         return 0            # selection already on screen
-    session = Session(app, X11())
+    desk = Wayland() if WAYLAND else X11()
+    session = Session(app, desk)
     if toolbar:
         return run_toolbar(app, session, lock)
     clear_old_thumbnail()
 
     if full:
-        screens = [app.screenAt(QCursor.pos()) or app.primaryScreen()] if to_clip else app.screens()
-        shots = [(s.grabWindow(0), s) for s in screens]
+        screens = [desk.screen()] if to_clip else app.screens()
+        shots = [(desk.picture(s), s) for s in screens]
         lock.unlock()
         session.deliver(shots, to_clip)
         return app.exec()
 
-    geo = app.primaryScreen().virtualGeometry()
-    shot = grab(geo)
+    shot = Shot(desk, app.screens())
 
     def done(img, ctrl, center):
         lock.unlock()
@@ -1145,9 +1414,13 @@ def main():
             return app.quit()
         session.deliver([(img, app.screenAt(center) or app.primaryScreen())], to_clip or ctrl)
 
-    overlay = Overlay(shot, geo, session.x11.windows(), done)
+    overlay = Overlay(desk.screen(), shot, desk.windows(), done)
     overlay.begin()
     return app.exec()
 
 
-sys.exit(main())
+try:
+    sys.exit(main())
+except Unsupported as e:
+    notify(str(e))
+    sys.exit(1)
