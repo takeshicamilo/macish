@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Spotlight-style search for KDE Plasma on X11.
+"""Spotlight-style search for KDE Plasma.
 
 Usage: spotlight                open or close the search window
        spotlight --background   get ready without showing anything (for login)
@@ -8,7 +8,7 @@ Usage: spotlight                open or close the search window
 Results come from KRunner, KDE's own search: apps, files, settings, calculator,
 web, bookmarks, power actions. One copy stays in the background so it opens instantly.
 """
-import os, socket, sys
+import fcntl, os, socket, sys, time
 
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 SOCKET = os.path.join(RUNTIME, "area-screenshot-spotlight.sock")
@@ -17,7 +17,7 @@ SOCKET = os.path.join(RUNTIME, "area-screenshot-spotlight.sock")
 def tell(message):
     """Pass a request to the copy already running, before loading anything heavy."""
     s = socket.socket(socket.AF_UNIX)
-    s.settimeout(1)
+    s.settimeout(10)        # it may still be starting, and answers when it is ready
     try:
         s.connect(SOCKET)
         s.sendall(message)
@@ -29,17 +29,46 @@ def tell(message):
         s.close()
 
 
+def claim():
+    """Become the one copy, before loading anything heavy, so that early requests wait for us."""
+    lock = open(SOCKET + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return None
+    if os.path.exists(SOCKET):
+        os.unlink(SOCKET)
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(SOCKET)
+    server.listen()
+    return lock, server
+
+
 background, leave = "--background" in sys.argv, "--quit" in sys.argv
-if tell(b"quit" if leave else b"ping" if background else b"toggle") or leave:
-    sys.exit(0)
+for attempt in range(40):
+    if tell(b"quit" if leave else b"ping" if background else b"toggle") or leave:
+        sys.exit(0)
+    claimed = claim()
+    if claimed:
+        break
+    time.sleep(.05)
+else:
+    sys.exit("Spotlight is running but doesn't answer.")
 
 import ctypes
-os.environ["QT_QPA_PLATFORM"] = "xcb"
+WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY")) and os.environ.get("XDG_SESSION_TYPE") != "x11"
+os.environ["QT_QPA_PLATFORM"] = "wayland" if WAYLAND else "xcb"
 from PySide6.QtCore import Property, QObject, QRect, QSocketNotifier, Signal, Slot
 from PySide6.QtDBus import QDBusConnection, QDBusMessage
 from PySide6.QtGui import QCursor, QGuiApplication, QRegion
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWidgets import QApplication
+HERE = os.path.dirname(os.path.realpath(__file__))
+PLACES = [HERE, os.path.join(HERE, "../share/area-screenshot")]
+if WAYLAND:
+    sys.path += PLACES
+    sys.dont_write_bytecode = True
+    import kwin
 
 
 class X11:
@@ -92,6 +121,19 @@ class X11:
         self.x.XFlush(self.d)
 
 
+class Wayland:
+    """The same requests on Wayland, where KWin gives a window opened by a shortcut the focus itself."""
+
+    def composited(self):
+        return True
+
+    def can_blur(self):
+        return kwin.can_blur()
+
+    def activate(self, win):
+        pass
+
+
 class Helper(QObject):
     changed = Signal()
 
@@ -111,6 +153,11 @@ class Helper(QObject):
         self._blurred = self.x11.can_blur()
         self.changed.emit()
         self.shape(*self.last)
+        if WAYLAND:
+            screen = kwin.active_screen()
+            self.win.setScreen(screen)
+            self.win.create()
+            return kwin.layer(self.win, kwin.TOP, (0, int(screen.geometry().height() * .2), 0, 0), keyboard=2)
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         area = screen.geometry()
         self.win.setPosition(area.x() + (area.width() - self.win.width()) // 2,
@@ -137,7 +184,12 @@ class Helper(QObject):
             for rect in rounded(*map(int, self.last)):
                 mask += QRect(*rect)
             self.win.setMask(mask)
-        if self._blurred:
+        if self._blurred and WAYLAND:
+            region = QRegion()
+            for rect in rounded(*map(int, self.last)):
+                region += QRect(*rect)
+            kwin.blur(self.win, region)
+        elif self._blurred:
             scale = self.win.devicePixelRatio()
             self.x11.blur(int(self.win.winId()), rounded(*(int(round(v * scale)) for v in self.last)))
 
@@ -162,12 +214,11 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setQuitLockEnabled(False)       # finished background jobs must not quit the program
     app.setApplicationName("spotlight")
-    helper = Helper(X11())
+    helper = Helper(Wayland() if WAYLAND else X11())
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("helper", helper)
-    here = os.path.dirname(os.path.realpath(__file__))
-    places = (os.path.join(here, "spotlight.qml"), os.path.join(here, "../share/area-screenshot/spotlight.qml"))
-    engine.load(next(filter(os.path.exists, places), places[0]))
+    pages = [os.path.join(p, "spotlight.qml") for p in PLACES]
+    engine.load(next(filter(os.path.exists, pages), pages[0]))
     if not engine.rootObjects():
         sys.exit("Spotlight needs KDE's Milou and Kirigami components (package: milou).")
     win = engine.rootObjects()[0]
@@ -180,13 +231,7 @@ def main():
             helper.place()
             win.metaObject().invokeMethod(win, "open")
 
-    try:
-        os.unlink(SOCKET)
-    except FileNotFoundError:
-        pass
-    server = socket.socket(socket.AF_UNIX)
-    server.bind(SOCKET)
-    server.listen()
+    server = claimed[1]
 
     def asked():
         conn, _ = server.accept()
