@@ -1,0 +1,212 @@
+#!/usr/bin/python3 -I
+"""Spotlight-style search for KDE Plasma on X11.
+
+Usage: spotlight                open or close the search window
+       spotlight --background   get ready without showing anything (for login)
+       spotlight --quit         stop the copy waiting in the background
+
+Results come from KRunner, KDE's own search: apps, files, settings, calculator,
+web, bookmarks, power actions. One copy stays in the background so it opens instantly.
+"""
+import os, socket, sys
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SOCKET = os.path.join(RUNTIME, "area-screenshot-spotlight.sock")
+
+
+def tell(message):
+    """Pass a request to the copy already running, before loading anything heavy."""
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(1)
+    try:
+        s.connect(SOCKET)
+        s.sendall(message)
+        s.recv(1)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+background, leave = "--background" in sys.argv, "--quit" in sys.argv
+if tell(b"quit" if leave else b"ping" if background else b"toggle") or leave:
+    sys.exit(0)
+
+import ctypes
+os.environ["QT_QPA_PLATFORM"] = "xcb"
+from PySide6.QtCore import Property, QObject, QRect, QSocketNotifier, Signal, Slot
+from PySide6.QtDBus import QDBusConnection, QDBusMessage
+from PySide6.QtGui import QCursor, QGuiApplication, QRegion
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtWidgets import QApplication
+
+
+class X11:
+    """Two requests Qt has no call for: take the focus, and blur what is behind."""
+
+    def __init__(self):
+        P, W, I, L = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long
+        self.x = x = ctypes.CDLL("libX11.so.6")
+        for name, res, args in (
+                ("XOpenDisplay", P, [ctypes.c_char_p]), ("XDefaultRootWindow", W, [P]),
+                ("XInternAtom", W, [P, ctypes.c_char_p, I]), ("XListProperties", P, [P, W, P]), ("XFree", I, [P]),
+                ("XGetSelectionOwner", W, [P, W]),
+                ("XChangeProperty", I, [P, W, W, W, I, I, P, I]), ("XFlush", I, [P]),
+                ("XSendEvent", I, [P, W, I, L, P])):
+            f = getattr(x, name)
+            f.restype, f.argtypes = res, args
+        self.d = x.XOpenDisplay(None)
+        self.root = x.XDefaultRootWindow(self.d)
+
+    def atom(self, name):
+        return self.x.XInternAtom(self.d, name.encode(), 0)
+
+    def composited(self):
+        return bool(self.x.XGetSelectionOwner(self.d, self.atom("_NET_WM_CM_S0")))
+
+    def can_blur(self):
+        """KWin lists the effect on the root window while it is switched on."""
+        n = ctypes.c_int()
+        found = self.x.XListProperties(self.d, self.root, ctypes.byref(n))
+        atoms = ctypes.cast(found, ctypes.POINTER(ctypes.c_ulong))[:n.value] if found else []
+        if found:
+            self.x.XFree(found)
+        return self.atom("_KDE_NET_WM_BLUR_BEHIND_REGION") in atoms
+
+    def activate(self, win):
+        class ClientMessage(ctypes.Structure):
+            _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                        ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message", ctypes.c_ulong),
+                        ("format", ctypes.c_int), ("data", ctypes.c_long * 5), ("space", ctypes.c_long * 16)]
+        # Source 2 is "the user asked for it", which focus stealing prevention lets through.
+        e = ClientMessage(33, 0, 1, self.d, win, self.atom("_NET_ACTIVE_WINDOW"), 32,
+                          (ctypes.c_long * 5)(2, 0, 0, 0, 0))
+        self.x.XSendEvent(self.d, self.root, 0, (1 << 19) | (1 << 20), ctypes.byref(e))
+        self.x.XFlush(self.d)
+
+    def blur(self, win, rects):
+        flat = [v for r in rects for v in r]
+        data = (ctypes.c_ulong * len(flat))(*flat)
+        self.x.XChangeProperty(self.d, win, self.atom("_KDE_NET_WM_BLUR_BEHIND_REGION"), 6, 32, 0, data, len(flat))
+        self.x.XFlush(self.d)
+
+
+class Helper(QObject):
+    changed = Signal()
+
+    def __init__(self, x11):
+        super().__init__()
+        self.x11, self.win, self.last = x11, None, None
+        self._blurred = x11.can_blur()
+
+    blurred = Property(bool, lambda self: self._blurred, notify=changed)
+
+    def attach(self, win):
+        self.win = win
+        win.setScreen(QGuiApplication.primaryScreen())
+        self.shape(*self.last)
+
+    def place(self):
+        self._blurred = self.x11.can_blur()
+        self.changed.emit()
+        self.shape(*self.last)
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        area = screen.geometry()
+        self.win.setPosition(area.x() + (area.width() - self.win.width()) // 2,
+                             area.y() + int(area.height() * .2))
+
+    @Slot(float, float, float, float, float)
+    def shape(self, x, y, w, h, r):
+        """Clicks beside the card go to the windows below, and only the card is blurred."""
+        self.last = (x, y, w, h, r)
+        if not self.win:
+            return
+
+        def rounded(x, y, w, h, r):
+            rects = [(x, y + r, w, max(1, h - 2 * r))]
+            for i in range(r):          # rounded corners, one line at a time
+                inset = int(round(r - (r * r - (r - i - .5) ** 2) ** .5))
+                rects += [(x + inset, y + i, w - 2 * inset, 1), (x + inset, y + h - 1 - i, w - 2 * inset, 1)]
+            return rects
+
+        if self.x11.composited():
+            self.win.setMask(QRegion(QRect(0, 0, int(w + 2 * x), int(h + 2 * x))))
+        else:                           # no transparency, as while a game runs: cut out the card
+            mask = QRegion()
+            for rect in rounded(*map(int, self.last)):
+                mask += QRect(*rect)
+            self.win.setMask(mask)
+        if self._blurred:
+            scale = self.win.devicePixelRatio()
+            self.x11.blur(int(self.win.winId()), rounded(*(int(round(v * scale)) for v in self.last)))
+
+    @Slot()
+    def activate(self):
+        self.x11.activate(int(self.win.winId()))
+
+    @Slot(str)
+    def copy(self, text):
+        QGuiApplication.clipboard().setText(text)
+
+    @Slot(str)
+    def reveal(self, url):
+        m = QDBusMessage.createMethodCall("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                                          "org.freedesktop.FileManager1", "ShowItems")
+        m.setArguments([[url], ""])
+        QDBusConnection.sessionBus().send(m)
+
+
+def main():
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+    app.setQuitLockEnabled(False)       # finished background jobs must not quit the program
+    app.setApplicationName("spotlight")
+    helper = Helper(X11())
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("helper", helper)
+    here = os.path.dirname(os.path.realpath(__file__))
+    places = (os.path.join(here, "spotlight.qml"), os.path.join(here, "../share/area-screenshot/spotlight.qml"))
+    engine.load(next(filter(os.path.exists, places), places[0]))
+    if not engine.rootObjects():
+        sys.exit("Spotlight needs KDE's Milou and Kirigami components (package: milou).")
+    win = engine.rootObjects()[0]
+    helper.attach(win)
+
+    def toggle():
+        if win.isVisible():
+            win.metaObject().invokeMethod(win, "close_")
+        else:
+            helper.place()
+            win.metaObject().invokeMethod(win, "open")
+
+    try:
+        os.unlink(SOCKET)
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(SOCKET)
+    server.listen()
+
+    def asked():
+        conn, _ = server.accept()
+        conn.settimeout(.5)
+        try:
+            message = conn.recv(16)
+        except OSError:
+            message = b""
+        if message == b"quit":
+            os._exit(0)
+        if message == b"toggle":
+            toggle()
+        conn.close()
+
+    notifier = QSocketNotifier(server.fileno(), QSocketNotifier.Read)
+    notifier.activated.connect(asked)
+    if not background:
+        toggle()
+    code = app.exec()
+    os._exit(code)          # KDE's libraries crash in their own cleanup after Python's
+
+
+main()
