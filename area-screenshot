@@ -1,31 +1,37 @@
 #!/usr/bin/python3 -I
-"""macOS-style screenshots for X11.
+"""macOS-style screenshots and screen recording for X11.
 
 Usage: area-screenshot [--full] [--clipboard]
+       area-screenshot --toolbar      (again while recording: stop)
 
 Area mode: drag a box and release. While dragging, hold Space to move the box,
 Shift to lock one direction, Alt to resize from the center. Press Space before
 dragging to capture a window with a click. Hold Ctrl at the end to copy instead
 of saving. Esc or right-click cancels.
 
+The toolbar has the same captures plus screen recording, a timer and sound.
+
 A thumbnail then appears in the corner: click to open the picture, drag it into
 another app, or swipe it right to dismiss it.
 """
-import ctypes, os, shutil, socket, subprocess, sys, time
+import ctypes, glob, os, shutil, signal, socket, subprocess, sys, tempfile, time
 os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"   # work in real pixels
 os.environ["QT_QPA_PLATFORM"] = "xcb"
 from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QMimeData,
                             QParallelAnimationGroup, QPoint, QPropertyAnimation, QRect, QRectF,
-                            QSocketNotifier, QStandardPaths, Qt, QTimer, QUrl)
+                            QSettings, QSize, QSocketNotifier, QStandardPaths, Qt, QTimer, QUrl)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QDrag, QFont, QFontMetrics,
-                           QGuiApplication, QPainter, QPen, QPixmap)
-from PySide6.QtWidgets import QApplication, QWidget
+                           QGuiApplication, QIcon, QPainter, QPen, QPixmap, QPolygonF, QRegion)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QPushButton, QSystemTrayIcon,
+                               QToolButton, QVBoxLayout, QLabel, QWidget)
 
 MIN = 4                 # ignore accidental clicks
 THUMB_SECONDS = 5
 DROP_SECONDS = 30       # the receiving app fetches a dropped picture from us after the drop
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 SOCKET = os.path.join(RUNTIME, "area-screenshot.sock")
+REC_SOCKET = os.path.join(RUNTIME, "area-screenshot-rec.sock")
+FPS = 60
 SOUND = "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga"
 FLOATING = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint
 
@@ -130,24 +136,13 @@ def camera_cursor():
     return QCursor(pm, 18, 16)
 
 
-class Overlay(QWidget):
-    def __init__(self, shot, geo, windows, done):
+class FullScreen(QWidget):
+    """A window over every screen that takes the keyboard."""
+
+    def __init__(self, geo):
         super().__init__(None, FLOATING)
-        self.shot, self.done = shot, done
-        self.windows = [r.translated(-geo.topLeft()) & QRect(QPoint(), geo.size()) for r in windows]
-        self.sel, self.dragging, self.picking = QRect(), False, False
-        self.start = self.cur = self.last = QCursor.pos() - geo.topLeft()
-        self.space, self.axis = False, None
-        # Shift may still be down from the shortcut itself: ignore it until released.
-        self.fresh_mods = False
         self.tries = 0
-        self.label_font = QFont()
-        self.label_font.setPixelSize(12)
-        self.cross, self.camera = cross_cursor(), camera_cursor()
-        self.dirty = self.label()[0].adjusted(-3, -3, 3, 3)
-        self.setAttribute(Qt.WA_OpaquePaintEvent)
         self.setMouseTracking(True)
-        self.setCursor(self.cross)
         self.setGeometry(geo)
 
     def begin(self):
@@ -162,6 +157,29 @@ class Overlay(QWidget):
         self.tries += 1
         if self.tries < 10:
             QTimer.singleShot(60, self.grab_input)
+
+    def leave(self):
+        self.windowHandle().setKeyboardGrabEnabled(False)
+        self.tries = 99
+        self.hide()
+
+
+class Overlay(FullScreen):
+    def __init__(self, shot, geo, windows, done):
+        super().__init__(geo)
+        self.shot, self.done = shot, done
+        self.windows = [r.translated(-geo.topLeft()) & QRect(QPoint(), geo.size()) for r in windows]
+        self.sel, self.dragging, self.picking = QRect(), False, False
+        self.start = self.cur = self.last = QCursor.pos() - geo.topLeft()
+        self.space, self.axis = False, None
+        # Shift may still be down from the shortcut itself: ignore it until released.
+        self.fresh_mods = False
+        self.label_font = QFont()
+        self.label_font.setPixelSize(12)
+        self.cross, self.camera = cross_cursor(), camera_cursor()
+        self.dirty = self.label()[0].adjusted(-3, -3, 3, 3)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setCursor(self.cross)
 
     def track(self, p, mods):
         """Update the box for the mouse at p, with the same modifier keys as macOS."""
@@ -269,9 +287,7 @@ class Overlay(QWidget):
             q.drawText(x, y, text)
 
     def close_with(self, img, mods=Qt.NoModifier):
-        self.windowHandle().setKeyboardGrabEnabled(False)
-        self.tries = 99
-        self.hide()
+        self.leave()
         center = self.sel.center() + self.geometry().topLeft()
         self.done(img, bool(mods & Qt.ControlModifier), center)
 
@@ -281,9 +297,9 @@ class Overlay(QWidget):
 class Thumbnail(QWidget):
     """Floating preview in the bottom-right corner of the screen."""
 
-    def __init__(self, img, path, screen, shadow, closed):
+    def __init__(self, img, path, screen, shadow, closed, video=False):
         super().__init__(None, FLOATING | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
-        self.img, self.path, self.closed = img, path, closed
+        self.img, self.path, self.closed, self.video = img, path, closed, video
         self.pad = 20 if shadow else 0
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_TranslucentBackground, shadow)
@@ -363,6 +379,14 @@ class Thumbnail(QWidget):
         q.drawRoundedRect(QRectF(self.card).adjusted(-.5, -.5, .5, .5), radius, radius)
         q.setPen(QPen(QColor(255, 255, 255, 170), 1))
         q.drawRoundedRect(QRectF(self.card).adjusted(.5, .5, -.5, -.5), radius, radius)
+        if self.video:
+            c = QRectF(self.card).center()
+            q.setPen(QPen(QColor(255, 255, 255, 230), 1.5))
+            q.setBrush(QColor(0, 0, 0, 130))
+            q.drawEllipse(c, 17, 17)
+            q.setPen(Qt.NoPen)
+            q.setBrush(QColor(255, 255, 255, 240))
+            q.drawPolygon(QPolygonF([c + QPoint(-5, -8), c + QPoint(-5, 8), c + QPoint(9, 0)]))
 
     def enterEvent(self, _):
         self.timer.stop()
@@ -419,7 +443,8 @@ class Thumbnail(QWidget):
     def drag(self):
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(self.file())])
-        mime.setData("image/png", png(self.img))
+        if not self.video:
+            mime.setData("image/png", png(self.img))
         drag = QDrag(self)
         drag.setMimeData(mime)
         drag.setPixmap(self.small)
@@ -445,12 +470,27 @@ def png(img):
     return data
 
 
-def save(img, folder):
-    base = os.path.join(folder, time.strftime("Screenshot %Y-%m-%d at %H.%M.%S"))
-    path, n = base + ".png", 2
+def desktop():
+    return QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+
+
+def free_path(folder, kind, ext):
+    base = os.path.join(folder, time.strftime(kind + " %Y-%m-%d at %H.%M.%S"))
+    path, n = base + ext, 2
     while os.path.exists(path):
-        path, n = f"{base} ({n}).png", n + 1
+        path, n = f"{base} ({n}){ext}", n + 1
+    return path
+
+
+def save(img, folder):
+    path = free_path(folder, "Screenshot", ".png")
     return path if img.save(path, "PNG") else None
+
+
+def notify(text):
+    print(text, file=sys.stderr)
+    if shutil.which("notify-send"):
+        subprocess.Popen(["notify-send", "-i", "camera-video", "Screen recording", text])
 
 
 def shutter():
@@ -460,43 +500,82 @@ def shutter():
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def clear_old_thumbnail():
-    """Ask a thumbnail still on screen to leave, so it isn't in the next picture."""
+def poke(path):
+    """Tell another copy of this tool to react, and wait for it; False if there is none."""
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(.4)
     try:
-        s.connect(SOCKET)
-        s.recv(1)               # returns once the other side has hidden it
-        time.sleep(.06)         # let the compositor draw a frame without it
+        s.connect(path)
     except OSError:
-        pass
+        s.close()
+        return False
+    try:
+        s.recv(1)               # returns when the other side closes the connection
+    except OSError:
+        pass                    # it is busy
     s.close()
+    return True
+
+
+class Listener:
+    """The other end of poke()."""
+
+    def __init__(self, path, react):
+        self.path, self.react = path, react
+        self.server = socket.socket(socket.AF_UNIX)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        self.server.bind(path)
+        self.server.listen()
+        self.notifier = QSocketNotifier(self.server.fileno(), QSocketNotifier.Read)
+        self.notifier.activated.connect(self.poked)
+
+    def poked(self):
+        conn, _ = self.server.accept()
+        self.react()
+        conn.close()
+
+    def close(self):
+        self.notifier.setEnabled(False)
+        self.server.close()
+        os.unlink(self.path)
+
+
+def clear_old_thumbnail():
+    """Ask a thumbnail still on screen to leave, so it isn't in the next picture."""
+    if poke(SOCKET):
+        time.sleep(.06)         # let the compositor draw a frame without it
 
 
 class Session:
-    def __init__(self, app, x11, to_clip):
-        self.app, self.x11, self.to_clip = app, x11, to_clip
-        self.thumbs, self.lingering, self.owns_clipboard, self.server = [], [], False, None
+    def __init__(self, app, x11):
+        self.app, self.x11 = app, x11
+        self.thumbs, self.lingering, self.owns_clipboard, self.listener = [], [], False, None
 
     def deliver(self, shots, to_clip):
         """shots: [(pixmap, screen)]"""
-        failed = False
         shutter()
-        desktop = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+        done = []
         for img, screen in shots:
             path = None
             if to_clip:
                 self.copy(img)
             else:
-                path = save(img, desktop)
+                path = save(img, desktop())
                 if not path:
-                    print("could not save to", desktop, file=sys.stderr)
-                    failed = True
+                    print("could not save to", desktop(), file=sys.stderr)
                     continue
-            self.thumbs.append(Thumbnail(img, path, screen, self.x11.composited(), self.closed))
-        if failed and not self.thumbs:
+            done.append((img, path, screen))
+        if not done:
             return self.app.exit(1)
-        self.listen()
+        self.present(done)
+
+    def present(self, items, video=False):
+        shadow = self.x11.composited()
+        self.thumbs = [Thumbnail(*item, shadow, self.closed, video) for item in items]
+        self.listener = Listener(SOCKET, self.asked_to_leave)
         for t in self.thumbs:
             t.begin()
 
@@ -513,23 +592,10 @@ class Session:
         self.owns_clipboard = QGuiApplication.clipboard().ownsClipboard()
         self.maybe_quit()
 
-    def listen(self):
-        try:
-            os.unlink(SOCKET)
-        except FileNotFoundError:
-            pass
-        self.server = socket.socket(socket.AF_UNIX)
-        self.server.bind(SOCKET)
-        self.server.listen()
-        self.notifier = QSocketNotifier(self.server.fileno(), QSocketNotifier.Read)
-        self.notifier.activated.connect(self.asked_to_leave)
-
     def asked_to_leave(self):
-        conn, _ = self.server.accept()
         for t in list(self.thumbs):
             t.vanish()
         self.app.sync()
-        conn.close()
 
     def closed(self, thumb, linger):
         if thumb in self.thumbs:
@@ -546,16 +612,522 @@ class Session:
             self.app.quit()
 
 
+# ---------------------------------------------------------------- toolbar
+
+MODES = (("screen", "Capture Entire Screen"), ("window", "Capture Selected Window"),
+         ("area", "Capture Selected Portion"), ("rec-screen", "Record Entire Screen"),
+         ("rec-area", "Record Selected Portion"))
+OPTIONS = (("save", "Save screenshots to", (("desktop", "Desktop"), ("clipboard", "Clipboard"))),
+           ("timer", "Timer", (("0", "None"), ("5", "5 Seconds"), ("10", "10 Seconds"))),
+           ("sound", "Record sound", (("none", "None"), ("mic", "Microphone"), ("system", "Computer sound"))),
+           ("pointer", "Mouse pointer in recordings", (("show", "Show"), ("hide", "Hide"))))
+HANDLES = ("lt", "t", "rt", "r", "rb", "b", "lb", "l")
+
+
+def mode_icon(mode, color):
+    pm = QPixmap(68, 52)            # drawn at twice the size it is shown
+    pm.fill(Qt.transparent)
+    q = QPainter(pm)
+    q.setRenderHint(QPainter.Antialiasing)
+    pen = QPen(color, 3.4)
+    box = QRectF(8, 8, 50, 34)
+    if mode.endswith("area"):
+        pen.setDashPattern([2.2, 1.8])
+    q.setPen(pen)
+    q.drawRoundedRect(box, 5, 5)
+    if mode == "window":
+        q.drawLine(QPoint(8, 18), QPoint(58, 18))
+        q.setBrush(color)
+        q.drawEllipse(QPoint(15, 13), 1, 1)
+    if mode in ("screen", "rec-screen"):
+        q.drawLine(QPoint(24, 47), QPoint(42, 47))
+    if mode.startswith("rec"):
+        q.setCompositionMode(QPainter.CompositionMode_Clear)
+        q.setPen(Qt.NoPen)
+        q.setBrush(Qt.black)
+        q.drawEllipse(QPoint(55, 38), 14, 14)
+        q.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        q.setPen(QPen(color, 3))
+        q.setBrush(Qt.NoBrush)
+        q.drawEllipse(QPoint(55, 38), 10, 10)
+        q.setPen(Qt.NoPen)
+        q.setBrush(color)
+        q.drawEllipse(QPoint(55, 38), 5, 5)
+    q.end()
+    return QIcon(pm)
+
+
+class Toolbar(FullScreen):
+    """The Command-Shift-5 controls, over the live screen."""
+
+    def __init__(self, geo, screen, windows, backdrop, done):
+        super().__init__(geo)
+        self.done, self.backdrop = done, backdrop
+        self.windows = [r.translated(-geo.topLeft()) & QRect(QPoint(), geo.size()) for r in windows]
+        self.here = screen.geometry().translated(-geo.topLeft())
+        self.config = QSettings("area-screenshot", "area-screenshot")
+        self.choice = {}
+        for key, _, values in OPTIONS:
+            v = str(self.config.value(key, values[0][0]))
+            self.choice[key] = v if v in dict(values) else values[0][0]
+        self.mode = str(self.config.value("mode", "area"))
+        if self.mode not in dict(MODES):
+            self.mode = "area"
+        sel = self.config.value("selection")
+        middle = QRect(0, 0, self.here.width() // 2, self.here.height() // 2)
+        middle.moveCenter(self.here.center())
+        self.sel = sel if isinstance(sel, QRect) and self.rect().contains(sel) and sel.width() > 20 else middle
+        self.grip, self.press, self.orig, self.over = None, QPoint(), QRect(), QRect()
+        if backdrop is None:
+            self.setAttribute(Qt.WA_TranslucentBackground)
+        self.camera = camera_cursor()
+        self.build_panel()
+        self.set_mode(self.mode)
+
+    def build_panel(self):
+        dark = self.palette().window().color().lightness() < 128
+        fg, bg, line, hover, on = (("#f2f2f4", "rgba(44,44,48,245)", "#5a5a60", "#4a4a50", "#66666e") if dark
+                                   else ("#1d1d1f", "rgba(246,246,248,248)", "#c9c9ce", "#e4e4e8", "#d2d2d8"))
+        self.setStyleSheet(f"""
+            QFrame#panel {{ background: {bg}; border: 1px solid {line}; border-radius: 12px; }}
+            QLabel {{ color: {fg}; font-size: 12px; font-weight: 600; }}
+            QToolButton, QPushButton {{ color: {fg}; background: transparent; border: none;
+                                        border-radius: 7px; padding: 6px 8px; font-size: 13px; }}
+            QToolButton:hover, QPushButton:hover {{ background: {hover}; }}
+            QToolButton:checked {{ background: {on}; }}
+            QPushButton#row {{ text-align: left; padding: 4px 12px 4px 8px; }}
+            QFrame#line {{ background: {line}; }}""")
+        self.panel = QFrame(self, objectName="panel")
+        self.panel.setCursor(Qt.ArrowCursor)
+        row = QHBoxLayout(self.panel)
+        row.setContentsMargins(10, 8, 10, 8)
+        row.setSpacing(4)
+
+        def divider():
+            line = QFrame(objectName="line")
+            line.setFixedSize(1, 30)
+            row.addWidget(line)
+
+        close = QToolButton(text="✕", toolTip="Close")
+        close.clicked.connect(self.cancel)
+        row.addWidget(close)
+        divider()
+        self.buttons = {}
+        for mode, name in MODES:
+            if mode == "rec-screen":
+                divider()
+            b = QToolButton(icon=mode_icon(mode, QColor(fg)), iconSize=QSize(34, 26), toolTip=name, checkable=True)
+            b.clicked.connect(lambda _, m=mode: self.set_mode(m))
+            self.buttons[mode] = b
+            row.addWidget(b)
+        divider()
+        self.options = QPushButton("Options  ▾")
+        self.options.clicked.connect(self.toggle_menu)
+        row.addWidget(self.options)
+        self.go = QPushButton("Capture")
+        self.go.clicked.connect(self.accept)
+        row.addWidget(self.go)
+        self.menu = QFrame(self, objectName="panel")
+        self.menu.setCursor(Qt.ArrowCursor)
+        col = QVBoxLayout(self.menu)
+        col.setContentsMargins(10, 10, 10, 10)
+        col.setSpacing(1)
+        self.rows = {}
+        for key, title, values in OPTIONS:
+            col.addWidget(QLabel(title))
+            for value, name in values:
+                b = QPushButton(objectName="row")
+                b.clicked.connect(lambda _, k=key, v=value: self.choose(k, v))
+                self.rows[key, value] = (b, name)
+                col.addWidget(b)
+            col.addSpacing(6)
+        self.menu.hide()
+        self.label_rows()
+
+    def label_rows(self):
+        for (key, value), (b, name) in self.rows.items():
+            b.setText(("✓  " if self.choice[key] == value else "     ") + name)
+
+    def choose(self, key, value):
+        self.choice[key] = value
+        self.config.setValue(key, value)
+        self.label_rows()
+
+    def toggle_menu(self):
+        self.menu.setVisible(self.menu.isHidden())
+        self.menu.adjustSize()
+        x = self.panel.x() + self.options.geometry().center().x() - self.menu.width() // 2
+        self.menu.move(x, self.panel.y() - self.menu.height() - 8)
+        self.menu.raise_()
+
+    def set_mode(self, mode):
+        self.mode = mode
+        self.config.setValue("mode", mode)
+        for m, b in self.buttons.items():
+            b.setChecked(m == mode)
+        self.go.setText("Record" if mode.startswith("rec") else "Capture")
+        self.go.setVisible(mode != "window")
+        self.panel.adjustSize()
+        self.panel.move(self.here.center().x() - self.panel.width() // 2,
+                        self.here.bottom() - self.panel.height() - 90)
+        self.menu.hide()
+        self.hover(self.mapFromGlobal(QCursor.pos()))
+        self.update()
+
+    def handles(self):
+        s = self.sel
+        x = {"l": s.left(), "r": s.right() + 1}
+        y = {"t": s.top(), "b": s.bottom() + 1}
+        mid = s.center()
+        return {h: QPoint(next((x[c] for c in h if c in x), mid.x()), next((y[c] for c in h if c in y), mid.y()))
+                for h in HANDLES}
+
+    def hit(self, p):
+        for name, at in self.handles().items():
+            if (p - at).manhattanLength() <= 14:
+                return name
+        s = self.sel
+        if s.contains(p):
+            return "in"
+        return ""
+
+    def hover(self, p):
+        shapes = {"": Qt.CrossCursor, "in": Qt.OpenHandCursor, "l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor,
+                  "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor, "lt": Qt.SizeFDiagCursor, "rb": Qt.SizeFDiagCursor,
+                  "rt": Qt.SizeBDiagCursor, "lb": Qt.SizeBDiagCursor}
+        if self.mode.endswith("area"):
+            return self.setCursor(shapes[self.hit(p)])
+        self.setCursor(Qt.PointingHandCursor if self.mode == "rec-screen" else self.camera)
+        over = QRect()
+        if self.mode == "window":
+            over = next((r for r in self.windows if r.contains(p)), QRect())
+        if over != self.over:
+            self.over = over
+            self.update()
+
+    def mousePressEvent(self, e):
+        p = e.position().toPoint()
+        if e.button() == Qt.RightButton:
+            return self.cancel()
+        if e.button() != Qt.LeftButton:
+            return
+        if self.menu.isVisible():
+            return self.menu.hide()
+        if self.mode.endswith("area"):
+            self.grip, self.press, self.orig = self.hit(p) or "new", p, QRect(self.sel)
+            if self.grip == "in":
+                self.setCursor(Qt.ClosedHandCursor)
+        elif self.mode == "window":
+            if not self.over.isEmpty():
+                self.finish(self.over)
+        else:
+            self.accept()
+
+    def mouseMoveEvent(self, e):
+        p = e.position().toPoint()
+        if not self.grip:
+            return self.hover(p)
+        o, d = self.orig, p - self.press
+        if self.grip == "in":
+            r = o.translated(d)
+            r.moveLeft(max(0, min(r.x(), self.width() - r.width())))
+            r.moveTop(max(0, min(r.y(), self.height() - r.height())))
+            self.sel = r
+        else:
+            if self.grip == "new":
+                x1, y1, x2, y2 = self.press.x(), self.press.y(), p.x(), p.y()
+            else:
+                x1, y1, x2, y2 = o.x(), o.y(), o.x() + o.width(), o.y() + o.height()
+                x1 += d.x() * ("l" in self.grip)
+                x2 += d.x() * ("r" in self.grip)
+                y1 += d.y() * ("t" in self.grip)
+                y2 += d.y() * ("b" in self.grip)
+            self.sel = QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)) & self.rect()
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self.grip:
+            self.grip = None
+            if self.sel.width() < 16 or self.sel.height() < 16:
+                self.sel = self.orig
+                self.update()
+            self.hover(e.position().toPoint())
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.cancel()
+        elif e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.accept()
+
+    def paintEvent(self, _):
+        q = QPainter(self)
+        if self.backdrop:
+            q.drawPixmap(0, 0, self.backdrop)
+        if self.mode.endswith("area"):
+            for r in QRegion(self.rect()) - QRegion(self.sel):
+                q.fillRect(r, QColor(0, 0, 0, 95))
+            q.fillRect(self.sel, QColor(0, 0, 0, 1))
+            q.setPen(QPen(QColor(255, 255, 255, 235), 1, Qt.DashLine))
+            q.drawRect(self.sel.adjusted(-1, -1, 0, 0))
+            q.setRenderHint(QPainter.Antialiasing)
+            q.setPen(QPen(QColor(90, 90, 95), 1))
+            q.setBrush(Qt.white)
+            for at in self.handles().values():
+                q.drawEllipse(QRectF(at.x() - 5, at.y() - 5, 10, 10))
+        elif self.mode == "window" and not self.over.isEmpty():
+            q.fillRect(self.over, QColor(60, 130, 246, 90))
+
+    def accept(self):
+        if self.mode.endswith("area"):
+            self.finish(self.sel)
+        elif self.mode != "window":
+            screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+            self.finish(screen.geometry().translated(-self.geometry().topLeft()))
+
+    def finish(self, rect):
+        self.config.setValue("selection", self.sel)
+        self.leave()
+        self.done(self.mode, rect.translated(self.geometry().topLeft()), self.choice)
+
+    def cancel(self):
+        self.leave()
+        self.done(None, None, None)
+
+
+class Countdown(QWidget):
+    def __init__(self, seconds, screen, then):
+        super().__init__(None, FLOATING | Qt.Tool | Qt.WindowTransparentForInput)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.left, self.then = seconds, then
+        self.resize(130, 130)
+        self.move(screen.geometry().center() - self.rect().center())
+        self.timer = QTimer(self, interval=1000)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start()
+        self.show()
+
+    def tick(self):
+        self.left -= 1
+        self.update()
+        if not self.left:
+            self.timer.stop()
+            self.setWindowOpacity(0)
+            self.hide()
+            QTimer.singleShot(90, self.then)
+
+    def paintEvent(self, _):
+        q = QPainter(self)
+        q.setRenderHint(QPainter.Antialiasing)
+        q.setPen(Qt.NoPen)
+        q.setBrush(QColor(30, 30, 32, 215))
+        q.drawEllipse(self.rect().adjusted(2, 2, -2, -2))
+        font = QFont()
+        font.setPixelSize(62)
+        q.setFont(font)
+        q.setPen(Qt.white)
+        q.drawText(self.rect(), Qt.AlignCenter, str(self.left))
+
+
+# ---------------------------------------------------------------- recording
+
+ENCODERS = (("h264_nvenc", ["-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"]),
+            ("libx264", ["-preset", "veryfast", "-crf", "20"]),
+            ("libopenh264", ["-b:v", "12M"]), ("mpeg4", ["-q:v", "3"]))
+
+
+def pick_encoder(size):
+    """The first encoder that really works here, at the size to be recorded."""
+    for name, args in ENCODERS:
+        test = ["ffmpeg", "-loglevel", "quiet", "-f", "lavfi", "-i", f"color=s={size}:r=30",
+                "-frames:v", "2", "-pix_fmt", "yuv420p", "-c:v", name, *args, "-f", "null", "-"]
+        if subprocess.run(test, stdin=subprocess.DEVNULL).returncode == 0:
+            return ["-c:v", name, *args]
+    return None
+
+
+class Frame(QWidget):
+    """A thin outline just outside the recorded area."""
+
+    def __init__(self, area):
+        super().__init__(None, FLOATING | Qt.Tool | Qt.WindowTransparentForInput)
+        self.setGeometry(area.adjusted(-3, -3, 3, 3))
+        self.setStyleSheet("background: #e5484d;")
+        self.setMask(QRegion(self.rect()) - QRegion(self.rect().adjusted(3, 3, -3, -3)))
+        self.show()
+
+
+class Recorder:
+    def __init__(self, session, area, screen, whole, choice):
+        self.session, self.screen, self.frame, self.proc = session, screen, None, None
+        self.stopping = False
+        area = area & screen.geometry()         # one screen, and even sizes for the video format
+        area.setWidth(max(2, area.width() // 2 * 2))
+        area.setHeight(max(2, area.height() // 2 * 2))
+        size = f"{area.width()}x{area.height()}"
+        encoder = pick_encoder(size) if shutil.which("ffmpeg") else None
+        if not encoder:
+            notify("Install ffmpeg to record the screen.")
+            return session.app.exit(1)
+        self.path = free_path(desktop(), "Screen Recording", ".mp4")
+        self.part = part_of(self.path)
+        sound = {"mic": "@DEFAULT_SOURCE@", "system": "@DEFAULT_MONITOR@"}.get(choice["sound"])
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+        if sound:
+            cmd += ["-thread_queue_size", "1024", "-f", "pulse", "-i", sound]
+        cmd += ["-thread_queue_size", "64", "-f", "x11grab", "-framerate", str(FPS),
+                "-draw_mouse", str(int(choice["pointer"] == "show")), "-video_size", size,
+                "-i", f"{os.environ['DISPLAY']}+{area.x()},{area.y()}",
+                "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", *encoder]
+        if sound:
+            cmd += ["-c:a", "aac", "-b:a", "160k"]
+        self.log = tempfile.TemporaryFile()
+        # If this program dies, so does ffmpeg.
+        # Written out every second, so a crash loses next to nothing.
+        self.proc = subprocess.Popen([*cmd, "-cluster_time_limit", "1000", "-flush_packets", "1", self.part],
+                                     stdin=subprocess.PIPE,
+                                     stdout=subprocess.DEVNULL, stderr=self.log,
+                                     preexec_fn=lambda: ctypes.CDLL(None).prctl(1, signal.SIGTERM))
+        if not whole:
+            self.frame = Frame(area)
+        self.tray = QSystemTrayIcon(stop_icon())
+        self.tray.setToolTip("Recording the screen. Click to stop.")
+        self.tray.activated.connect(self.stop)
+        self.tray.show()
+        self.listener = Listener(REC_SOCKET, self.stop)
+        self.watch = QTimer(interval=100)
+        self.watch.timeout.connect(self.check)
+        self.watch.start()
+
+    def stop(self, *_):
+        if not self.stopping:
+            self.stopping = True
+            self.tray.hide()
+            if self.frame:
+                self.frame.hide()
+            try:
+                self.proc.stdin.write(b"q")
+                self.proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+
+    def check(self):
+        if self.proc.poll() is None:
+            return
+        self.watch.stop()
+        self.stop()
+        frame, finished = QPixmap(), finish_recording(self.part, self.path)
+        self.listener.close()
+        if finished:
+            out = subprocess.run(["ffmpeg", "-loglevel", "quiet", "-i", self.path, "-frames:v", "1", "-f",
+                                  "image2pipe", "-c:v", "png", "-"], stdin=subprocess.DEVNULL, capture_output=True)
+            frame.loadFromData(QByteArray(out.stdout))
+        if frame.isNull():
+            self.log.seek(0)
+            why = self.log.read().decode(errors="replace").strip().splitlines()
+            notify("The recording failed. " + (why[-1] if why else ""))
+            return self.session.app.exit(1)
+        self.session.present([(frame, self.path, self.screen)], video=True)
+
+
+def stop_icon():
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    q = QPainter(pm)
+    q.setRenderHint(QPainter.Antialiasing)
+    q.setPen(Qt.NoPen)
+    q.setBrush(QColor("#e5484d"))
+    q.drawEllipse(4, 4, 56, 56)
+    q.setBrush(Qt.white)
+    q.drawRoundedRect(22, 22, 20, 20, 3, 3)
+    q.end()
+    return QIcon(pm)
+
+
+def part_of(path):
+    """Where a recording is kept until it ends: hidden, and in MKV, which survives a crash."""
+    folder, name = os.path.split(path)
+    return os.path.join(folder, "." + name.removesuffix(".mp4") + ".mkv")
+
+
+def finish_recording(part, path):
+    """Repack a recording as MP4, without encoding it again."""
+    if not os.path.exists(part):
+        return False
+    done = subprocess.run(["ffmpeg", "-loglevel", "quiet", "-n", "-i", part, "-c", "copy",
+                           "-movflags", "+faststart", path], stdin=subprocess.DEVNULL).returncode == 0
+    if done:
+        os.unlink(part)
+    elif os.path.exists(path):
+        os.unlink(path)
+    return done
+
+
+def rescue_recordings():
+    """Finish recordings that were cut short, for example by logging out."""
+    for part in glob.glob(os.path.join(glob.escape(desktop()), ".Screen Recording *.mkv")):
+        path = os.path.join(os.path.dirname(part), os.path.basename(part)[1:].removesuffix(".mkv") + ".mp4")
+        if not os.path.exists(path):
+            finish_recording(part, path)
+
+
+def grab(area):
+    """A picture of part of the desktop, which may span several screens."""
+    shot = QPixmap(area.size())
+    shot.fill(Qt.black)
+    p = QPainter(shot)
+    for s in QApplication.screens():
+        p.drawPixmap(s.geometry().topLeft() - area.topLeft(), s.grabWindow(0))
+    p.end()
+    return shot
+
+
+def run_toolbar(app, session, lock):
+    rescue_recordings()
+    geo = app.primaryScreen().virtualGeometry()
+    screen = app.screenAt(QCursor.pos()) or app.primaryScreen()
+    backdrop = None if session.x11.composited() else grab(geo)
+
+    def done(mode, rect, choice):
+        if mode is None:
+            return app.quit()
+        where = app.screenAt(rect.center()) or screen
+
+        def act():
+            clear_old_thumbnail()
+            lock.unlock()
+            if mode.startswith("rec"):
+                session.recorder = Recorder(session, rect, where, mode == "rec-screen", choice)
+            else:
+                session.deliver([(grab(rect), where)], choice["save"] == "clipboard")
+
+        wait = int(choice["timer"])
+        if wait:
+            session.countdown = Countdown(wait, where, act)
+        else:
+            QTimer.singleShot(90, act)      # let the compositor draw a frame without the toolbar
+
+    bar = Toolbar(geo, screen, session.x11.windows(), backdrop, done)
+    bar.begin()
+    return app.exec()
+
+
 def main():
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
+    app.setQuitLockEnabled(False)       # finished background jobs must not quit the program
     full, to_clip = "--full" in sys.argv, "--clipboard" in sys.argv
+    toolbar = "--toolbar" in sys.argv
+    if toolbar and poke(REC_SOCKET):
+        return 0            # a recording was running: that stopped it
     lock = QLockFile(os.path.join(RUNTIME, "area-screenshot.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
         return 0            # selection already on screen
+    session = Session(app, X11())
+    if toolbar:
+        return run_toolbar(app, session, lock)
     clear_old_thumbnail()
-    session = Session(app, X11(), to_clip)
 
     if full:
         screens = [app.screenAt(QCursor.pos()) or app.primaryScreen()] if to_clip else app.screens()
@@ -565,12 +1137,7 @@ def main():
         return app.exec()
 
     geo = app.primaryScreen().virtualGeometry()
-    shot = QPixmap(geo.size())
-    shot.fill(Qt.black)
-    p = QPainter(shot)
-    for s in app.screens():
-        p.drawPixmap(s.geometry().topLeft() - geo.topLeft(), s.grabWindow(0))
-    p.end()
+    shot = grab(geo)
 
     def done(img, ctrl, center):
         lock.unlock()
