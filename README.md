@@ -1,7 +1,8 @@
 # Macish
 
-The Mac features you miss, on Linux: macOS-style screenshots, screen recording,
-Spotlight search and Command-key shortcuts for KDE Plasma, on Wayland and X11.
+The Mac features you miss, on Linux: a Dock, macOS-style screenshots, screen
+recording, Spotlight search and Command-key shortcuts for KDE Plasma, on Wayland
+and X11.
 
 ![Dragging a box takes a screenshot and a thumbnail slides in; then Space picks a whole window](images/demo.gif)
 
@@ -10,6 +11,8 @@ Spotlight search and Command-key shortcuts for KDE Plasma, on Wayland and X11.
 
 ## What it does
 
+- **[The Dock](#the-dock)**, with magnification, folders that fan out, minimized
+  windows and the Trash (Wayland only)
 - **[Screenshots](#screenshots)** of an area, a window or the whole screen, saved
   or copied, with a thumbnail you can open or drag into another app
 - **[Screen recording](#recording-the-screen)** at 60 frames per second, with sound,
@@ -35,9 +38,44 @@ and **Command ⌘** on a Mac keyboard; KDE calls it Meta.
 | Whole screen, copied to the clipboard | **Win + Ctrl + Shift + 3** | |
 | Toolbar with screen recording | **Win + Shift + 5** | **Win + Shift + R** |
 | Spotlight search | **Win + Space** | **Alt + Space** |
+| Turn Dock hiding on or off | **Win + Alt + D** | |
 
 These keys open this tool even if Spectacle or KRunner uses them too. KRunner is
 still on **Alt + F2**.
+
+## The Dock
+
+![Icons grow under the mouse, the calculator opens, shrinks into the Dock and comes back, and a folder fans out](images/dock.gif)
+
+It starts with the apps from Plasma's taskbar, your Downloads folder and the Trash,
+and opens when you log in. It needs Wayland.
+
+| To | Do this |
+|---|---|
+| Open an app, or go to its windows | Click it. A dot marks open apps |
+| Open another window | Middle-click |
+| See an app's windows, recent files and actions, or quit it | Right-click, or press and hold. **Alt** turns Quit into Force Quit |
+| Rearrange | Drag an icon |
+| Keep an open app in the Dock | Drag it to the left of the line, or right-click → **Options → Keep in Dock** |
+| Add an app, a file or a folder | Drag it in from the file manager |
+| Remove something | Drag it out until **Remove** appears, then let go |
+| Open a file with an app | Drop the file on the app |
+| Delete a file | Drop it on the Trash |
+| Make the Dock bigger or smaller | Drag the line between the icons |
+| Bring it to another monitor | Hold the mouse at the bottom edge of that monitor |
+
+![The Downloads folder open as a grid above the Dock](images/dock-stack.png)
+
+Click a folder to see what's inside, as a fan, a grid or a list. You can drag files
+out of a fan or a grid, and **Ctrl**-click one to see it in the file manager.
+
+Right-click the line and choose **Dock Settings** to move the Dock to the left or
+right, hide it until you need it, change the magnification, or minimize windows with
+the Genie effect. Genie is KWin's own Magic Lamp animation, so it applies to every
+window.
+
+Unread counts and download progress appear on apps that report them to the desktop.
+The Dock uses about 90 MB of memory.
 
 ## Screenshots
 
@@ -149,6 +187,7 @@ app, using [keyd](https://github.com/rvaiya/keyd):
 | **⌘ Backspace** | Delete to the start of the line |
 | **⌘ [  ]** / **⌘ Shift [  ]** | Back and forward / previous and next tab |
 | **⌘ +  −  0** | Zoom |
+| **⌥ ⌘ D** | Turn Dock hiding on or off |
 
 In Konsole, Yakuake and kitty, ⌘ C copies and Ctrl + C still interrupts.
 
