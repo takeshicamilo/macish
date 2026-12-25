@@ -1,0 +1,131 @@
+#!/usr/bin/python3 -I
+"""Mac-style area screenshot (X11). Usage: area-screenshot [--clipboard]
+Drag a box; releasing the mouse takes the screenshot (hold Ctrl: clipboard).
+Esc / right-click: cancel."""
+import os, sys, time
+os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"   # work in real pixels
+os.environ["QT_QPA_PLATFORM"] = "xcb"
+from PySide6.QtCore import (QBuffer, QByteArray, QIODevice, QLockFile, QMimeData, QPoint,
+                            QRect, QStandardPaths, Qt, QTimer)
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QWidget
+
+MIN = 4  # ignore accidental clicks
+
+
+class Overlay(QWidget):
+    def __init__(self, shot, geo, to_clip, lock):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint)
+        self.shot, self.to_clip, self.lock = shot, to_clip, lock
+        self.sel, self.dragging, self.start = QRect(), False, QPoint()
+        self.tries = 0
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.setCursor(Qt.CrossCursor)
+        self.setGeometry(geo)
+
+    def begin(self):
+        self.show()
+        self.raise_()
+        self.grab_input()
+
+    def grab_input(self):
+        # The shortcut's own key grab may linger for a moment, so ask a few times.
+        self.activateWindow()
+        self.windowHandle().setKeyboardGrabEnabled(True)
+        self.tries += 1
+        if self.tries < 10:
+            QTimer.singleShot(60, self.grab_input)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.RightButton:
+            self.cancel()
+        elif e.button() == Qt.LeftButton:
+            self.start, self.dragging = e.position().toPoint(), True
+
+    def mouseMoveEvent(self, e):
+        if self.dragging:
+            p, s = e.position().toPoint(), self.start
+            self.sel = QRect(min(s.x(), p.x()), min(s.y(), p.y()),
+                             abs(p.x() - s.x()), abs(p.y() - s.y())) & self.rect()
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() != Qt.LeftButton or not self.dragging:
+            return
+        self.dragging = False
+        if self.sel.width() < MIN or self.sel.height() < MIN:
+            self.sel = QRect()
+            return self.update()
+        self.capture(e.modifiers())
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:
+            self.cancel()
+
+    def paintEvent(self, _):
+        q = QPainter(self)
+        q.drawPixmap(0, 0, self.shot)
+        q.fillRect(self.rect(), QColor(0, 0, 0, 70))
+        if not self.sel.isEmpty():
+            q.drawPixmap(self.sel, self.shot, self.sel)
+            q.setPen(QColor(255, 255, 255, 220))
+            q.drawRect(self.sel.adjusted(-1, -1, 0, 0))
+
+    def finish(self):
+        self.windowHandle().setKeyboardGrabEnabled(False)
+        self.tries = 99
+        self.hide()
+        self.lock.unlock()
+
+    def cancel(self):
+        self.finish()
+        QApplication.quit()
+
+    def capture(self, mods):
+        img = self.shot.copy(self.sel)
+        self.finish()
+        if self.to_clip or mods & Qt.ControlModifier:
+            return self.copy(img)
+        folder = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+        base = os.path.join(folder, time.strftime("Screenshot %Y-%m-%d at %H.%M.%S"))
+        path, n = base + ".png", 2
+        while os.path.exists(path):
+            path, n = f"{base} ({n}).png", n + 1
+        if not img.save(path, "PNG"):
+            print("could not save", path, file=sys.stderr)
+            return QApplication.exit(1)
+        QApplication.quit()
+
+    def copy(self, img):
+        # On X11 the copying program must stay alive (invisibly) until something else is copied.
+        data = QByteArray()
+        buf = QBuffer(data)
+        buf.open(QIODevice.WriteOnly)
+        img.save(buf, "PNG")
+        mime = QMimeData()
+        mime.setData("image/png", data)
+        cb = QGuiApplication.clipboard()
+        cb.setMimeData(mime)
+        cb.dataChanged.connect(lambda: None if cb.ownsClipboard() else QApplication.quit())
+
+
+def main():
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+    lock = QLockFile(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "area-screenshot.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        return 0            # selection already on screen
+    geo = app.primaryScreen().virtualGeometry()
+    shot = QPixmap(geo.size())
+    shot.fill(Qt.black)
+    p = QPainter(shot)
+    for s in app.screens():
+        p.drawPixmap(s.geometry().topLeft() - geo.topLeft(), s.grabWindow(0))
+    p.end()
+    o = Overlay(shot, geo, "--clipboard" in sys.argv, lock)
+    o.begin()
+    return app.exec()
+
+
+sys.exit(main())
