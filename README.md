@@ -7,11 +7,17 @@ a small thumbnail slides into the corner. No menus, toolbar or tray icon.
 
 ## Shortcuts
 
-| Keys | Result |
-|---|---|
-| **Meta + Shift + 4** | Screenshot an area, save to the Desktop |
-| **Meta + Shift + 3** | Screenshot the whole screen, save to the Desktop |
-| Add **Ctrl** to either | Copy to the clipboard instead |
+Both macOS and Windows habits work. **Win** is the Windows key on a PC keyboard
+and **Command ⌘** on a Mac keyboard; KDE calls it Meta.
+
+| Result | macOS style | Windows style |
+|---|---|---|
+| Area, saved to the Desktop | **Win + Shift + 4** | |
+| Area, copied to the clipboard | **Win + Ctrl + Shift + 4** | **Win + Shift + S** or **PrtSc** |
+| Whole screen, saved to the Desktop | **Win + Shift + 3** | **Win + PrtSc** |
+| Whole screen, copied to the clipboard | **Win + Ctrl + Shift + 3** | |
+
+If you have Spectacle, the Windows-style keys open this tool instead of it.
 
 ### Selecting an area
 
@@ -30,7 +36,7 @@ Drag a box and release the mouse to take the screenshot. While dragging:
 
 ![A window highlighted in blue under a camera cursor](images/window.png)
 
-Press **Meta + Shift + 4**, then **Space**, then click a window. Anything
+Press **Win + Shift + 4**, then **Space**, then click a window. Anything
 covering the window is captured too.
 
 ### The thumbnail
@@ -67,10 +73,42 @@ Shift+4 as `$`. You can change them in System Settings → Shortcuts, or when
 installing:
 
 ```sh
-AREA_KEY='Meta+F4' AREA_CLIP_KEY='Meta+Ctrl+F4' FULL_KEY='Meta+F3' FULL_CLIP_KEY='Meta+Ctrl+F3' ./install.sh
+WINDOWS_KEYS=no ./install.sh            # only the macOS-style keys
+AREA_KEY='Meta+F4, F9' ./install.sh     # your own; also AREA_CLIP_KEY, FULL_KEY, FULL_CLIP_KEY
 ```
 
 To remove everything: `./install.sh --uninstall`
+
+## Optional: Mac keys everywhere
+
+`mac-keys` makes the Windows key (or Command) work like Command on a Mac in every
+app, using [keyd](https://github.com/rvaiya/keyd):
+
+| Keys | Action |
+|---|---|
+| **⌘ C, V, X, Z, A, S, F, T, W…** | Copy, paste, cut, undo, select all, save, find, new tab, close tab… |
+| **⌘ Q** / **⌘ M** or **⌘ H** | Close the window / minimize it |
+| **⌘ Space** / **⌘ Tab** / **⌘ `` ` ``** | Search / switch apps / switch windows of one app |
+| **⌘ ←  →  ↑  ↓** | Start or end of the line, top or bottom of the document |
+| **⌥ ←  →** / **⌥ Backspace** | Move by word / delete a word (⌥ is Alt) |
+| **⌘ Backspace** | Delete to the start of the line |
+| **⌘ [  ]** / **⌘ Shift [  ]** | Back and forward / previous and next tab |
+| **⌘ +  −  0** | Zoom |
+
+In Konsole, Yakuake and kitty, ⌘ C copies and Ctrl + C still interrupts.
+
+```sh
+sudo pacman -S keyd python-dbus python-gobject    # Arch
+./mac-keys/install.sh
+```
+
+It asks for your password, because keyd is a system service and the change applies
+to every user. An existing keyd configuration is backed up, and
+`./mac-keys/install.sh --uninstall` restores it. If the keyboard ever misbehaves,
+press **Backspace + Escape + Enter** to stop keyd.
+
+With Mac keys on, **Win + Shift + S** is Save As, like on a Mac. Use **PrtSc** or
+**Win + Shift + 4** for screenshots.
 
 ## Other X11 desktops
 
