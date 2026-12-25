@@ -1,46 +1,52 @@
 #!/bin/bash
 # Usage: ./install.sh [--uninstall]
-# Override the shortcuts: SAVE_KEY='Meta+$' CLIP_KEY='Meta+Ctrl+$' ./install.sh
+# Override a shortcut: AREA_KEY='Meta+F4' ./install.sh
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
-# KDE on X11 sees Shift+4 as "$" (US layout), so Meta+Shift+4 is stored as Meta+$
-SAVE_KEY=${SAVE_KEY:-'Meta+$'}
-CLIP_KEY=${CLIP_KEY:-'Meta+Ctrl+$'}
 bin="$HOME/.local/bin/area-screenshot"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-save=screenshot-area-desktop.desktop
-clip=screenshot-area-clipboard.desktop
 service=plasma-kglobalaccel.service
+
+# KDE on X11 sees Shift+3 as "#" and Shift+4 as "$" (US layout),
+# so Meta+Shift+4 is stored as Meta+$
+# file | name | arguments | shortcut
+entries=(
+    "screenshot-area-desktop|Screenshot area to Desktop||${AREA_KEY:-Meta+\$}"
+    "screenshot-area-clipboard|Screenshot area to clipboard| --clipboard|${AREA_CLIP_KEY:-Meta+Ctrl+\$}"
+    "screenshot-full-desktop|Screenshot screen to Desktop| --full|${FULL_KEY:-Meta+#}"
+    "screenshot-full-clipboard|Screenshot screen to clipboard| --full --clipboard|${FULL_CLIP_KEY:-Meta+Ctrl+#}"
+)
+uninstall=; [ "${1:-}" = --uninstall ] && uninstall=1
 
 for c in kwriteconfig6 kbuildsycoca6 systemctl; do
     command -v "$c" >/dev/null || { echo "Missing $c: this installer needs KDE Plasma 6." >&2; exit 1; }
 done
 
-entry() { # file, name, arguments
-    printf '[Desktop Entry]\nType=Application\nName=%s\nExec="%s"%s\nIcon=camera-photo\nNoDisplay=true\nStartupNotify=false\n' \
-        "$2" "$bin" "$3" > "$apps/$1"
-}
-bind() { kwriteconfig6 --file kglobalshortcutsrc --group services --group "$1" --key _launch "${@:2}"; }
-
-if [ "${1:-}" = --uninstall ]; then
-    rm -f -- "$bin" "$apps/$save" "$apps/$clip"
+if [ "$uninstall" ]; then
+    rm -f -- "$bin"
 else
     /usr/bin/python3 -c 'import PySide6.QtWidgets' 2>/dev/null ||
         { echo "Missing PySide6 (Arch: pyside6, Fedora: python3-pyside6)." >&2; exit 1; }
     mkdir -p "$HOME/.local/bin" "$apps"
     install -m755 area-screenshot "$bin"
-    entry "$save" "Screenshot area to Desktop" ""
-    entry "$clip" "Screenshot area to clipboard" " --clipboard"
 fi
-
+for e in "${entries[@]}"; do
+    IFS='|' read -r file name args _ <<< "$e"
+    if [ "$uninstall" ]; then
+        rm -f -- "$apps/$file.desktop"
+    else
+        printf '[Desktop Entry]\nType=Application\nName=%s\nExec="%s"%s\nIcon=camera-photo\nNoDisplay=true\nStartupNotify=false\n' \
+            "$name" "$bin" "${args:+ ${args# }}" > "$apps/$file.desktop"
+    fi
+done
 kbuildsycoca6 >/dev/null 2>&1 || true
+
 # The shortcut service rewrites its config on exit, so edit it while stopped.
 trap 'systemctl --user start "$service"' EXIT
 systemctl --user stop "$service"
-if [ "${1:-}" = --uninstall ]; then
-    bind "$save" --delete; bind "$clip" --delete
-    echo "Uninstalled."
-else
-    bind "$save" "$SAVE_KEY"; bind "$clip" "$CLIP_KEY"
-    echo "Installed. Save to Desktop: $SAVE_KEY   Copy to clipboard: $CLIP_KEY"
-fi
+for e in "${entries[@]}"; do
+    IFS='|' read -r file name _ key <<< "$e"
+    if [ "$uninstall" ]; then set -- --delete; else set -- "$key"; echo "$key  →  $name"; fi
+    kwriteconfig6 --file kglobalshortcutsrc --group services --group "$file.desktop" --key _launch "$@"
+done
+[ "$uninstall" ] && echo "Uninstalled." || echo "Installed."

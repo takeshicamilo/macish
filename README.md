@@ -1,23 +1,50 @@
 # area-screenshot
 
-macOS-style area screenshots for KDE Plasma on X11. Just a shortcut and a
-selection box: no menus, toolbar, tray icon or notifications.
+macOS-style screenshots for KDE Plasma on X11. Press a shortcut, drag a box, and
+a small thumbnail slides into the corner. No menus, toolbar or tray icon.
+
+![Dragging a box takes a screenshot and a thumbnail slides in; then Space picks a whole window](images/demo.gif)
+
+## Shortcuts
 
 | Keys | Result |
 |---|---|
-| **Meta + Shift + 4** | Save to the Desktop |
-| **Meta + Ctrl + Shift + 4** | Copy to the clipboard |
+| **Meta + Shift + 4** | Screenshot an area, save to the Desktop |
+| **Meta + Shift + 3** | Screenshot the whole screen, save to the Desktop |
+| Add **Ctrl** to either | Copy to the clipboard instead |
 
-Drag a box and release the mouse to take the screenshot. Hold **Ctrl** while
-releasing to copy instead of save. **Esc** or right-click cancels.
+### Selecting an area
 
-**While dragging:** everything outside the box is dimmed.
+![A selection box over a file manager, with a crosshair showing its size](images/selecting.png)
 
-![Dragging a selection box over a window while the rest of the screen is dimmed](images/selecting.png)
+Drag a box and release the mouse to take the screenshot. While dragging:
 
-**The result:** only what was inside the box.
+- hold **Space** to move the box
+- hold **Shift** to change only its width or height
+- hold **Alt** to resize it from the center
+- hold **Ctrl** as you release to copy instead of save
 
-![The saved screenshot, containing just the selected area](images/result.png)
+**Esc** or right-click cancels.
+
+### Capturing a window
+
+![A window highlighted in blue under a camera cursor](images/window.png)
+
+Press **Meta + Shift + 4**, then **Space**, then click a window. Anything
+covering the window is captured too.
+
+### The thumbnail
+
+![The thumbnail in the bottom-right corner of the desktop](images/thumbnail.png)
+
+It stays for five seconds, or as long as the mouse is over it.
+
+- **Click** it to open the picture
+- **Drag** it into another app, such as a chat or a file manager
+- **Swipe it right**, or right-click it, to dismiss it
+
+The picture is already saved when the thumbnail appears, so dismissing it never
+loses anything.
 
 ## Requirements
 
@@ -26,29 +53,30 @@ releasing to copy instead of save. **Esc** or right-click cancels.
 
 ## Install
 
-Clone it and run the installer:
-
 ```sh
 git clone https://github.com/takeshicamilo/area-screenshot.git
 cd area-screenshot
 ./install.sh
 ```
 
-It copies the script to `~/.local/bin` and sets up both shortcuts. The default
-keys assume a US keyboard layout, where KDE sees Shift+4 as `$`. To use others:
+It copies the script to `~/.local/bin` and sets up the shortcuts. Run it again
+after `git pull` to update.
+
+The default keys assume a US keyboard layout, where KDE sees Shift+3 as `#` and
+Shift+4 as `$`. You can change them in System Settings → Shortcuts, or when
+installing:
 
 ```sh
-SAVE_KEY='Meta+F4' CLIP_KEY='Meta+Ctrl+F4' ./install.sh
+AREA_KEY='Meta+F4' AREA_CLIP_KEY='Meta+Ctrl+F4' FULL_KEY='Meta+F3' FULL_CLIP_KEY='Meta+Ctrl+F3' ./install.sh
 ```
-
-You can also change them later in System Settings → Shortcuts.
 
 To remove everything: `./install.sh --uninstall`
 
 ## Other X11 desktops
 
-The script itself doesn't depend on KDE. Bind `area-screenshot` and
-`area-screenshot --clipboard` to any keys you like. This is untested outside KDE.
+The script itself doesn't depend on KDE. Bind `area-screenshot` to any key you
+like, with `--full` for the whole screen and `--clipboard` to copy. This is
+untested outside KDE.
 
 ## License
 

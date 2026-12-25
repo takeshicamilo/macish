@@ -1,26 +1,153 @@
 #!/usr/bin/python3 -I
-"""Mac-style area screenshot (X11). Usage: area-screenshot [--clipboard]
-Drag a box; releasing the mouse takes the screenshot (hold Ctrl: clipboard).
-Esc / right-click: cancel."""
-import os, sys, time
+"""macOS-style screenshots for X11.
+
+Usage: area-screenshot [--full] [--clipboard]
+
+Area mode: drag a box and release. While dragging, hold Space to move the box,
+Shift to lock one direction, Alt to resize from the center. Press Space before
+dragging to capture a window with a click. Hold Ctrl at the end to copy instead
+of saving. Esc or right-click cancels.
+
+A thumbnail then appears in the corner: click to open the picture, drag it into
+another app, or swipe it right to dismiss it.
+"""
+import ctypes, os, shutil, socket, subprocess, sys, time
 os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "0"   # work in real pixels
 os.environ["QT_QPA_PLATFORM"] = "xcb"
-from PySide6.QtCore import (QBuffer, QByteArray, QIODevice, QLockFile, QMimeData, QPoint,
-                            QRect, QStandardPaths, Qt, QTimer)
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPixmap
+from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QIODevice, QLockFile, QMimeData,
+                            QParallelAnimationGroup, QPoint, QPropertyAnimation, QRect, QRectF,
+                            QSocketNotifier, QStandardPaths, Qt, QTimer, QUrl)
+from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QDrag, QFont, QFontMetrics,
+                           QGuiApplication, QPainter, QPen, QPixmap)
 from PySide6.QtWidgets import QApplication, QWidget
 
-MIN = 4  # ignore accidental clicks
+MIN = 4                 # ignore accidental clicks
+THUMB_SECONDS = 5
+DROP_SECONDS = 30       # the receiving app fetches a dropped picture from us after the drop
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SOCKET = os.path.join(RUNTIME, "area-screenshot.sock")
+SOUND = "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga"
+FLOATING = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint
+
+
+# ---------------------------------------------------------------- X11 queries
+
+class X11:
+    """The few things Qt doesn't expose: the window list and the compositor."""
+
+    def __init__(self):
+        P, W, I = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+        self.x = x = ctypes.CDLL("libX11.so.6")
+        for name, res, args in (
+                ("XOpenDisplay", P, [ctypes.c_char_p]), ("XDefaultRootWindow", W, [P]),
+                ("XInternAtom", W, [P, ctypes.c_char_p, I]), ("XGetSelectionOwner", W, [P, W]),
+                ("XGetWindowProperty", I, [P, W, W, ctypes.c_long, ctypes.c_long, I, W, P, P, P, P, P]),
+                ("XGetGeometry", I, [P, W, P, P, P, P, P, P, P]),
+                ("XTranslateCoordinates", I, [P, W, W, I, I, P, P, P]), ("XFree", I, [P])):
+            f = getattr(x, name)
+            f.restype, f.argtypes = res, args
+        # A window may vanish while we look at it; Xlib would exit the program.
+        self.handler = ctypes.CFUNCTYPE(I, P, P)(lambda *_: 0)
+        x.XSetErrorHandler(self.handler)
+        self.d = x.XOpenDisplay(None)
+        self.root = x.XDefaultRootWindow(self.d)
+
+    def atom(self, name):
+        return self.x.XInternAtom(self.d, name.encode(), 0)
+
+    def prop(self, win, name):
+        kind, n, left = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_ulong()
+        fmt, data = ctypes.c_int(), ctypes.POINTER(ctypes.c_ulong)()
+        r = ctypes.byref
+        if self.x.XGetWindowProperty(self.d, win, self.atom(name), 0, 4096, 0, 0,
+                                     r(kind), r(fmt), r(n), r(left), r(data)) or not data:
+            return []
+        out = [data[i] for i in range(n.value)] if fmt.value == 32 else []
+        self.x.XFree(data)
+        return out
+
+    def composited(self):
+        return bool(self.x.XGetSelectionOwner(self.d, self.atom("_NET_WM_CM_S0")))
+
+    def windows(self):
+        """Visible windows as rectangles including their frames, topmost first."""
+        out, desktop = [], (self.prop(self.root, "_NET_CURRENT_DESKTOP") or [0])[0]
+        hidden = self.atom("_NET_WM_STATE_HIDDEN")
+        for win in reversed(self.prop(self.root, "_NET_CLIENT_LIST_STACKING")):
+            on = (self.prop(win, "_NET_WM_DESKTOP") or [desktop])[0] & 0xffffffff
+            if on not in (desktop, 0xffffffff) or hidden in self.prop(win, "_NET_WM_STATE"):
+                continue
+            r, w = ctypes.byref, ctypes.c_ulong()
+            x, y, ww, hh, b, dep = (ctypes.c_int() for _ in range(6))
+            if not (self.x.XGetGeometry(self.d, win, r(w), r(x), r(y), r(ww), r(hh), r(b), r(dep)) and
+                    self.x.XTranslateCoordinates(self.d, win, self.root, 0, 0, r(x), r(y), r(w))):
+                continue
+            rect = QRect(x.value, y.value, ww.value, hh.value)
+            for name, sign in (("_NET_FRAME_EXTENTS", 1), ("_GTK_FRAME_EXTENTS", -1)):
+                e = self.prop(win, name)
+                if len(e) == 4:
+                    left, right, top, bottom = (sign * v for v in e)
+                    rect.adjust(-left, -top, right, bottom)
+            out.append(rect)
+        return out
+
+
+# ---------------------------------------------------------------- selection
+
+def cross_cursor():
+    n = 33
+    pm = QPixmap(n, n)
+    pm.fill(Qt.transparent)
+    p, c = QPainter(pm), n // 2
+    for color, width in ((QColor(255, 255, 255, 200), 3), (QColor(20, 20, 20), 1)):
+        p.setPen(QPen(color, width, Qt.SolidLine, Qt.FlatCap))
+        for a, b in ((0, c - 3), (c + 4, n)):
+            p.drawLine(a, c, b, c)
+            p.drawLine(c, a, c, b)
+    p.setPen(QPen(QColor(255, 255, 255, 200), 3))
+    p.setRenderHint(QPainter.Antialiasing)
+    p.drawEllipse(QPoint(c, c), 6, 6)
+    p.setPen(QPen(QColor(20, 20, 20), 1))
+    p.drawEllipse(QPoint(c, c), 6, 6)
+    p.end()
+    return QCursor(pm, c, c)
+
+
+def camera_cursor():
+    pm = QPixmap(36, 30)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(QPen(QColor(20, 20, 20), 1.5))
+    p.setBrush(Qt.white)
+    p.drawRoundedRect(QRectF(12, 2, 12, 8), 2, 2)
+    p.drawRoundedRect(QRectF(2, 6, 32, 21), 4, 4)
+    p.setPen(Qt.NoPen)
+    p.drawRect(QRectF(13, 6, 10, 3))
+    p.setPen(QPen(QColor(20, 20, 20), 1.5))
+    p.drawEllipse(QRectF(11.5, 10, 13, 13))
+    p.end()
+    return QCursor(pm, 18, 16)
 
 
 class Overlay(QWidget):
-    def __init__(self, shot, geo, to_clip, lock):
-        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.BypassWindowManagerHint)
-        self.shot, self.to_clip, self.lock = shot, to_clip, lock
-        self.sel, self.dragging, self.start = QRect(), False, QPoint()
+    def __init__(self, shot, geo, windows, done):
+        super().__init__(None, FLOATING)
+        self.shot, self.done = shot, done
+        self.windows = [r.translated(-geo.topLeft()) & QRect(QPoint(), geo.size()) for r in windows]
+        self.sel, self.dragging, self.picking = QRect(), False, False
+        self.start = self.cur = self.last = QCursor.pos() - geo.topLeft()
+        self.space, self.axis = False, None
+        # Shift may still be down from the shortcut itself: ignore it until released.
+        self.fresh_mods = False
         self.tries = 0
+        self.label_font = QFont()
+        self.label_font.setPixelSize(12)
+        self.cross, self.camera = cross_cursor(), camera_cursor()
+        self.dirty = self.label()[0].adjusted(-3, -3, 3, 3)
         self.setAttribute(Qt.WA_OpaquePaintEvent)
-        self.setCursor(Qt.CrossCursor)
+        self.setMouseTracking(True)
+        self.setCursor(self.cross)
         self.setGeometry(geo)
 
     def begin(self):
@@ -36,86 +163,407 @@ class Overlay(QWidget):
         if self.tries < 10:
             QTimer.singleShot(60, self.grab_input)
 
+    def track(self, p, mods):
+        """Update the box for the mouse at p, with the same modifier keys as macOS."""
+        d, self.last = p - self.last, p
+        if not mods & (Qt.ShiftModifier | Qt.AltModifier):
+            self.fresh_mods = True
+        if self.picking:
+            self.sel = next((r for r in self.windows if r.contains(p)), QRect())
+        elif self.dragging:
+            if self.space:
+                self.start, self.cur = self.start + d, self.cur + d
+            elif self.fresh_mods and mods & Qt.ShiftModifier:
+                if not self.axis and not d.isNull():
+                    self.axis = "x" if abs(d.x()) >= abs(d.y()) else "y"
+                self.cur += QPoint(d.x(), 0) if self.axis == "x" else QPoint(0, d.y())
+            else:
+                self.axis, self.cur = None, QPoint(p)
+            s, c = self.start, self.cur
+            if self.fresh_mods and mods & Qt.AltModifier:
+                s = s * 2 - c
+            self.sel = QRect(min(s.x(), c.x()), min(s.y(), c.y()),
+                             abs(c.x() - s.x()), abs(c.y() - s.y())) & self.rect()
+        self.refresh()
+
+    def refresh(self):
+        now = self.sel.adjusted(-2, -2, 2, 2) | self.label()[0].adjusted(-3, -3, 3, 3)
+        self.update(self.dirty)
+        self.update(now)
+        self.dirty = now
+
+    def label(self):
+        """Position before dragging, size while dragging, next to the crosshair."""
+        if self.picking:
+            return QRect(), ()
+        a, b = ((self.sel.width(), self.sel.height()) if self.dragging
+                else (self.last.x(), self.last.y()))
+        fm, lines = QFontMetrics(self.label_font), (str(a), str(b))
+        w, h = max(fm.horizontalAdvance(t) for t in lines) + 2, fm.height() * 2
+        x, y = self.last.x() + 12, self.last.y() + 10
+        if x + w > self.width():
+            x = self.last.x() - 12 - w
+        if y + h > self.height():
+            y = self.last.y() - 10 - h
+        return QRect(x, y, w, h), lines
+
     def mousePressEvent(self, e):
         if e.button() == Qt.RightButton:
-            self.cancel()
-        elif e.button() == Qt.LeftButton:
-            self.start, self.dragging = e.position().toPoint(), True
+            self.close_with(None)
+        elif e.button() == Qt.LeftButton and not self.picking:
+            p = e.position().toPoint()
+            self.start, self.cur, self.last, self.dragging = p, QPoint(p), p, True
+            self.axis = None
 
     def mouseMoveEvent(self, e):
-        if self.dragging:
-            p, s = e.position().toPoint(), self.start
-            self.sel = QRect(min(s.x(), p.x()), min(s.y(), p.y()),
-                             abs(p.x() - s.x()), abs(p.y() - s.y())) & self.rect()
-            self.update()
+        self.track(e.position().toPoint(), e.modifiers())
 
     def mouseReleaseEvent(self, e):
-        if e.button() != Qt.LeftButton or not self.dragging:
+        if e.button() != Qt.LeftButton or not (self.dragging or self.picking):
             return
+        self.track(e.position().toPoint(), e.modifiers())
         self.dragging = False
         if self.sel.width() < MIN or self.sel.height() < MIN:
             self.sel = QRect()
-            return self.update()
-        self.capture(e.modifiers())
+            return self.refresh()
+        self.close_with(self.shot.copy(self.sel), e.modifiers())
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
-            self.cancel()
+            self.close_with(None)
+        elif e.key() == Qt.Key_Space and not e.isAutoRepeat():
+            if self.dragging:
+                self.space = True
+            else:
+                self.picking = not self.picking
+                self.sel = QRect()
+                self.setCursor(self.camera if self.picking else self.cross)
+                self.track(self.last, e.modifiers())
+        else:
+            self.track(self.last, QGuiApplication.queryKeyboardModifiers())
 
-    def paintEvent(self, _):
+    def keyReleaseEvent(self, e):
+        if e.key() == Qt.Key_Space and not e.isAutoRepeat():
+            self.space = False
+        self.track(self.last, QGuiApplication.queryKeyboardModifiers())
+
+    def paintEvent(self, e):
         q = QPainter(self)
-        q.drawPixmap(0, 0, self.shot)
-        q.fillRect(self.rect(), QColor(0, 0, 0, 70))
+        q.drawPixmap(e.rect(), self.shot, e.rect())
         if not self.sel.isEmpty():
-            q.drawPixmap(self.sel, self.shot, self.sel)
-            q.setPen(QColor(255, 255, 255, 220))
-            q.drawRect(self.sel.adjusted(-1, -1, 0, 0))
+            if self.picking:
+                q.fillRect(self.sel, QColor(60, 130, 246, 90))
+            else:
+                q.fillRect(self.sel, QColor(128, 128, 128, 60))
+                q.setPen(QColor(255, 255, 255, 230))
+                q.drawRect(self.sel.adjusted(-1, -1, 0, 0))
+        box, lines = self.label()
+        q.setFont(self.label_font)
+        fm = QFontMetrics(self.label_font)
+        for i, text in enumerate(lines):
+            x, y = box.x(), box.y() + fm.ascent() + i * fm.height()
+            q.setPen(QColor(255, 255, 255, 210))
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                q.drawText(x + dx, y + dy, text)
+            q.setPen(QColor(20, 20, 20))
+            q.drawText(x, y, text)
 
-    def finish(self):
+    def close_with(self, img, mods=Qt.NoModifier):
         self.windowHandle().setKeyboardGrabEnabled(False)
         self.tries = 99
         self.hide()
-        self.lock.unlock()
+        center = self.sel.center() + self.geometry().topLeft()
+        self.done(img, bool(mods & Qt.ControlModifier), center)
 
-    def cancel(self):
-        self.finish()
-        QApplication.quit()
 
-    def capture(self, mods):
-        img = self.shot.copy(self.sel)
-        self.finish()
-        if self.to_clip or mods & Qt.ControlModifier:
-            return self.copy(img)
-        folder = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
-        base = os.path.join(folder, time.strftime("Screenshot %Y-%m-%d at %H.%M.%S"))
-        path, n = base + ".png", 2
-        while os.path.exists(path):
-            path, n = f"{base} ({n}).png", n + 1
-        if not img.save(path, "PNG"):
-            print("could not save", path, file=sys.stderr)
-            return QApplication.exit(1)
-        QApplication.quit()
+# ---------------------------------------------------------------- thumbnail
+
+class Thumbnail(QWidget):
+    """Floating preview in the bottom-right corner of the screen."""
+
+    def __init__(self, img, path, screen, shadow, closed):
+        super().__init__(None, FLOATING | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.img, self.path, self.closed = img, path, closed
+        self.pad = 20 if shadow else 0
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TranslucentBackground, shadow)
+        self.setCursor(Qt.PointingHandCursor)
+        area = screen.availableGeometry()
+        full = screen.geometry().size()
+        limit = QRect(0, 0, max(160, full.width() // 9), max(110, full.height() // 7)).size()
+        small = img.size()
+        if small.width() > limit.width() or small.height() > limit.height():
+            small = small.scaled(limit, Qt.KeepAspectRatio)
+        self.small = img.scaled(small.expandedTo(QRect(0, 0, 1, 1).size()),
+                                Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        card = small.expandedTo(QRect(0, 0, 80, 56).size())   # tiny pictures sit on a small card
+        self.card = QRect(self.pad, self.pad, card.width(), card.height())
+        self.resize(card.width() + 2 * self.pad, card.height() + 2 * self.pad)
+        margin = 20 - self.pad
+        self.home = QPoint(area.right() + 1 - self.width() - margin,
+                           area.bottom() + 1 - self.height() - margin)
+        self.away = self.home + QPoint(card.width() // 2 + 20, 0)
+        self.press, self.swiping, self.gone, self.anim = None, False, False, None
+        self.timer = QTimer(self, singleShot=True, interval=THUMB_SECONDS * 1000)
+        self.timer.timeout.connect(self.dismiss)
+
+    def begin(self):
+        self.setWindowOpacity(0)
+        self.move(self.away)
+        self.show()
+        self.slide(self.home, 1, 280)
+        self.timer.start()
+
+    def slide(self, pos, opacity, ms, then=None):
+        self.anim = QParallelAnimationGroup(self)
+        for prop, end in ((b"pos", pos), (b"windowOpacity", opacity)):
+            a = QPropertyAnimation(self, prop, self.anim)
+            a.setDuration(ms)
+            a.setEndValue(end)
+            a.setEasingCurve(QEasingCurve.OutCubic)
+            self.anim.addAnimation(a)
+        if then:
+            self.anim.finished.connect(then)
+        self.anim.start()
+
+    def dismiss(self):
+        if not self.gone:
+            self.gone = True
+            self.timer.stop()
+            self.slide(self.pos() + self.away - self.home, 0, 220, lambda: self.vanish())
+
+    def vanish(self, linger=0):
+        self.gone = True
+        self.timer.stop()
+        if self.anim:
+            self.anim.stop()
+        self.setWindowOpacity(0)
+        self.hide()
+        self.closed(self, linger)
+
+    def paintEvent(self, _):
+        q = QPainter(self)
+        q.setRenderHint(QPainter.Antialiasing)
+        radius = 7 if self.pad else 0
+        q.setPen(Qt.NoPen)
+        for i in range(self.pad - 4, 0, -1):          # soft shadow, slightly below
+            q.setBrush(QColor(0, 0, 0, 7))
+            q.drawRoundedRect(self.card.adjusted(-i, -i + 4, i, i + 3), radius + i, radius + i)
+        q.setBrush(QColor(238, 238, 240))
+        q.drawRoundedRect(self.card, radius, radius)
+        spot = self.small.rect()
+        spot.moveCenter(self.card.center())
+        brush = QBrush(self.small)
+        q.setBrushOrigin(spot.topLeft())
+        q.setBrush(brush)
+        r = radius if spot.size() == self.card.size() else 0
+        q.drawRoundedRect(spot, r, r)
+        q.setBrush(Qt.NoBrush)
+        q.setPen(QPen(QColor(0, 0, 0, 70), 1))
+        q.drawRoundedRect(QRectF(self.card).adjusted(-.5, -.5, .5, .5), radius, radius)
+        q.setPen(QPen(QColor(255, 255, 255, 170), 1))
+        q.drawRoundedRect(QRectF(self.card).adjusted(.5, .5, -.5, -.5), radius, radius)
+
+    def enterEvent(self, _):
+        self.timer.stop()
+
+    def leaveEvent(self, _):
+        if not self.gone and not self.press:
+            self.timer.start()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and not self.gone:
+            self.press, self.swiping = e.globalPosition().toPoint(), False
+
+    def mouseMoveEvent(self, e):
+        if not self.press or self.gone:
+            return
+        d = e.globalPosition().toPoint() - self.press
+        if self.swiping:
+            self.move(self.home + QPoint(max(0, d.x()), 0))
+        elif d.manhattanLength() >= 10:
+            if d.x() > 0 and abs(d.y()) < d.x():
+                self.swiping = True
+            else:
+                self.press = None
+                self.drag()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.RightButton:
+            return self.dismiss()
+        if e.button() != Qt.LeftButton or not self.press or self.gone:
+            return
+        moved, self.press = e.globalPosition().toPoint() - self.press, None
+        if not self.swiping:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.file()))
+            self.dismiss()
+        elif moved.x() > 30:
+            self.dismiss()
+        else:
+            self.slide(self.home, 1, 150)
+            self.timer.start()
+
+    def wheelEvent(self, e):
+        d = e.angleDelta()
+        if abs(d.x()) > abs(d.y()):          # two-finger swipe
+            self.dismiss()
+
+    def file(self):
+        """Clipboard pictures get a file only when one is needed; it is gone after logout."""
+        if not self.path:
+            folder = os.path.join(RUNTIME, "area-screenshot")
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            self.path = save(self.img, folder)
+        return self.path
+
+    def drag(self):
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(self.file())])
+        mime.setData("image/png", png(self.img))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.setPixmap(self.small)
+        drag.setHotSpot(self.small.rect().center())
+        self.setWindowOpacity(.35)
+        dropped = drag.exec(Qt.CopyAction) != Qt.IgnoreAction
+        if self.gone:
+            return
+        if dropped:
+            self.vanish(DROP_SECONDS)
+        else:
+            self.setWindowOpacity(1)
+            self.timer.start()
+
+
+# ---------------------------------------------------------------- output
+
+def png(img):
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "PNG")
+    return data
+
+
+def save(img, folder):
+    base = os.path.join(folder, time.strftime("Screenshot %Y-%m-%d at %H.%M.%S"))
+    path, n = base + ".png", 2
+    while os.path.exists(path):
+        path, n = f"{base} ({n}).png", n + 1
+    return path if img.save(path, "PNG") else None
+
+
+def shutter():
+    player = next(filter(None, map(shutil.which, ("pw-play", "paplay"))), None)
+    if player and os.path.exists(SOUND):
+        subprocess.Popen([player, SOUND], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def clear_old_thumbnail():
+    """Ask a thumbnail still on screen to leave, so it isn't in the next picture."""
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(.4)
+    try:
+        s.connect(SOCKET)
+        s.recv(1)               # returns once the other side has hidden it
+        time.sleep(.06)         # let the compositor draw a frame without it
+    except OSError:
+        pass
+    s.close()
+
+
+class Session:
+    def __init__(self, app, x11, to_clip):
+        self.app, self.x11, self.to_clip = app, x11, to_clip
+        self.thumbs, self.lingering, self.owns_clipboard, self.server = [], [], False, None
+
+    def deliver(self, shots, to_clip):
+        """shots: [(pixmap, screen)]"""
+        failed = False
+        shutter()
+        desktop = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
+        for img, screen in shots:
+            path = None
+            if to_clip:
+                self.copy(img)
+            else:
+                path = save(img, desktop)
+                if not path:
+                    print("could not save to", desktop, file=sys.stderr)
+                    failed = True
+                    continue
+            self.thumbs.append(Thumbnail(img, path, screen, self.x11.composited(), self.closed))
+        if failed and not self.thumbs:
+            return self.app.exit(1)
+        self.listen()
+        for t in self.thumbs:
+            t.begin()
 
     def copy(self, img):
         # On X11 the copying program must stay alive (invisibly) until something else is copied.
-        data = QByteArray()
-        buf = QBuffer(data)
-        buf.open(QIODevice.WriteOnly)
-        img.save(buf, "PNG")
         mime = QMimeData()
-        mime.setData("image/png", data)
+        mime.setData("image/png", png(img))
         cb = QGuiApplication.clipboard()
         cb.setMimeData(mime)
-        cb.dataChanged.connect(lambda: None if cb.ownsClipboard() else QApplication.quit())
+        self.owns_clipboard = True
+        cb.dataChanged.connect(self.clipboard_changed)
+
+    def clipboard_changed(self):
+        self.owns_clipboard = QGuiApplication.clipboard().ownsClipboard()
+        self.maybe_quit()
+
+    def listen(self):
+        try:
+            os.unlink(SOCKET)
+        except FileNotFoundError:
+            pass
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(SOCKET)
+        self.server.listen()
+        self.notifier = QSocketNotifier(self.server.fileno(), QSocketNotifier.Read)
+        self.notifier.activated.connect(self.asked_to_leave)
+
+    def asked_to_leave(self):
+        conn, _ = self.server.accept()
+        for t in list(self.thumbs):
+            t.vanish()
+        self.app.sync()
+        conn.close()
+
+    def closed(self, thumb, linger):
+        if thumb in self.thumbs:
+            self.thumbs.remove(thumb)
+            self.lingering.append(thumb)     # it owns the data of a drop still in progress
+            QTimer.singleShot(linger * 1000, lambda: self.lingered(thumb))
+
+    def lingered(self, thumb):
+        self.lingering.remove(thumb)
+        self.maybe_quit()
+
+    def maybe_quit(self):
+        if not self.thumbs and not self.lingering and not self.owns_clipboard:
+            self.app.quit()
 
 
 def main():
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
-    lock = QLockFile(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "area-screenshot.lock"))
+    full, to_clip = "--full" in sys.argv, "--clipboard" in sys.argv
+    lock = QLockFile(os.path.join(RUNTIME, "area-screenshot.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
         return 0            # selection already on screen
+    clear_old_thumbnail()
+    session = Session(app, X11(), to_clip)
+
+    if full:
+        screens = [app.screenAt(QCursor.pos()) or app.primaryScreen()] if to_clip else app.screens()
+        shots = [(s.grabWindow(0), s) for s in screens]
+        lock.unlock()
+        session.deliver(shots, to_clip)
+        return app.exec()
+
     geo = app.primaryScreen().virtualGeometry()
     shot = QPixmap(geo.size())
     shot.fill(Qt.black)
@@ -123,8 +571,15 @@ def main():
     for s in app.screens():
         p.drawPixmap(s.geometry().topLeft() - geo.topLeft(), s.grabWindow(0))
     p.end()
-    o = Overlay(shot, geo, "--clipboard" in sys.argv, lock)
-    o.begin()
+
+    def done(img, ctrl, center):
+        lock.unlock()
+        if img is None:
+            return app.quit()
+        session.deliver([(img, app.screenAt(center) or app.primaryScreen())], to_clip or ctrl)
+
+    overlay = Overlay(shot, geo, session.x11.windows(), done)
+    overlay.begin()
     return app.exec()
 
 
