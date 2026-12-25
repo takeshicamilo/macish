@@ -9,13 +9,14 @@ bin="$HOME/.local/bin/area-screenshot"
 search="$HOME/.local/bin/spotlight"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 apps="$data/applications"
-page="$data/area-screenshot/spotlight.qml"
+parts="$data/area-screenshot"
 login="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/area-screenshot-spotlight.desktop"
 serials="${XDG_STATE_HOME:-$HOME/.local/state}/kglobalshortcutsstaterc"
 service=plasma-kglobalaccel.service
+wayland=; if [ "${XDG_SESSION_TYPE:-}" = wayland ]; then wayland=1; fi
 
 # Meta is the Windows key, or Command on a Mac keyboard.
-# KDE on X11 sees Shift+3, 4 and 5 as "#", "$" and "%" (US layout),
+# KDE sees Shift+3, 4 and 5 as "#", "$" and "%" (US layout),
 # so Meta+Shift+4 is stored as Meta+$
 win_area=', Meta+Shift+S, Print'
 win_full=', Meta+Print'
@@ -32,7 +33,7 @@ entries=(
 search_entry="area-screenshot-spotlight|Spotlight search|\"$search\"|${SPOTLIGHT_KEY:-Meta+Space, Alt+Space}"
 uninstall=; if [ "${1:-}" = --uninstall ]; then uninstall=1; fi
 
-for c in kwriteconfig6 kbuildsycoca6 systemctl; do
+for c in kwriteconfig6 kbuildsycoca6 systemctl busctl; do
     command -v "$c" >/dev/null || { echo "Missing $c: this installer needs KDE Plasma 6." >&2; exit 1; }
 done
 
@@ -51,6 +52,16 @@ EOF
         SPOTLIGHT=no
     fi
     command -v ffmpeg >/dev/null || echo "Install ffmpeg too if you want to record the screen." >&2
+    if [ "$wayland" ]; then
+        version=$(kwin_wayland --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
+        if [ "$(printf '%s\n' 6.8 "${version:-0}" | sort -V | head -1)" != 6.8 ]; then
+            echo "On Wayland this tool needs Plasma 6.8 or newer. On older versions, log in with Plasma (X11)." >&2
+            exit 1
+        fi
+        command -v wl-copy >/dev/null || echo "Install wl-clipboard too: copying pictures needs it." >&2
+        gst-inspect-1.0 --exists pipewiresrc 2>/dev/null ||
+            echo "Install gst-plugin-pipewire too if you want to record the screen." >&2
+    fi
 fi
 
 add=() remove=()
@@ -64,10 +75,18 @@ fi
 
 # Spotlight stays in memory; stop the old copy before replacing it.
 if [ -x "$search" ]; then "$search" --quit || true; fi
-if [ "$uninstall" ]; then rm -f -- "$bin"; fi
+if [ "$uninstall" ]; then rm -f -- "$bin" "$parts/kwin.py"; fi
 if [ "${#remove[@]}" -gt 0 ]; then
-    rm -f -- "$search" "$page" "$login"
-    rmdir -- "${page%/*}" 2>/dev/null || true
+    rm -f -- "$search" "$parts/spotlight.qml" "$login"
+    rmdir -- "$parts" 2>/dev/null || true
+fi
+
+# On Wayland, KWin itself handles the shortcuts, and it can't be stopped to edit its file.
+kwin_keys() {
+    busctl --user call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel "$@" 2>/dev/null
+}
+if [ "$wayland" ]; then
+    for e in "${remove[@]}"; do kwin_keys unregister ss "${e%%|*}.desktop" _launch >/dev/null || true; done
 fi
 
 desktop_file() {    # name, command, icon
@@ -75,26 +94,49 @@ desktop_file() {    # name, command, icon
 }
 for e in "${remove[@]}"; do rm -f -- "$apps/${e%%|*}.desktop"; done
 if [ "${#add[@]}" -gt 0 ]; then
-    mkdir -p "${bin%/*}" "$apps" "${serials%/*}"
+    mkdir -p "${bin%/*}" "$apps" "$parts" "${serials%/*}"
     install -m755 area-screenshot "$bin"
+    install -m644 kwin.py "$parts/kwin.py"
 fi
 for e in "${add[@]}"; do
     IFS='|' read -r file name cmd _ <<< "$e"
     icon=camera-photo
     if [ "$e" = "$search_entry" ]; then
         icon=search
-        mkdir -p "${page%/*}" "${login%/*}"
+        mkdir -p "${login%/*}"
         install -m755 spotlight "$search"
-        install -m644 spotlight.qml "$page"
+        install -m644 spotlight.qml "$parts/spotlight.qml"
         { desktop_file "$name" "$cmd --background" "$icon"; echo 'OnlyShowIn=KDE;'; } > "$login"
     fi
     desktop_file "$name" "$cmd" "$icon" > "$apps/$file.desktop"
 done
 kbuildsycoca6 >/dev/null 2>&1 || true
 
-# The shortcut service rewrites its config on exit, so edit it while stopped.
-trap 'systemctl --user start "$service"' EXIT
-systemctl --user stop "$service"
+if [ "$wayland" ]; then
+    # Hand the keys to the running KWin. It saves them half a second later.
+    for e in "${add[@]}"; do
+        IFS='|' read -r file name _ key <<< "$e"
+        # Each key travels as four numbers, for sequences of up to four presses.
+        numbers=$(/usr/bin/python3 -c '
+import sys
+from PySide6.QtGui import QKeySequence
+keys = [QKeySequence(k.strip())[0].toCombined() for k in sys.argv[1].split(", ")]
+print(len(keys), *(f"4 {k} 0 0 0" for k in keys))' "$key")
+        for _ in 1 2 3 4 5 6 7 8; do        # KWin needs a moment to notice the new .desktop files
+            kwin_keys doRegister as 4 "$file.desktop" _launch "$name" "$name" || true
+            # 6: replace the old keys, and start listening. It answers with the keys now in use.
+            # shellcheck disable=SC2086
+            got=$(kwin_keys setShortcutKeys 'asa(ai)u' 4 "$file.desktop" _launch "$name" "$name" $numbers 6) || true
+            if [[ $got == "a(ai) "[1-9]* ]]; then break; fi
+            sleep .5
+        done
+    done
+    sleep 1.5
+elif systemctl --user show-environment >/dev/null 2>&1; then
+    # The shortcut service rewrites its config on exit, so edit it while stopped.
+    trap 'systemctl --user start "$service"' EXIT
+    systemctl --user stop "$service"
+fi
 # When two shortcuts want the same key, KDE gives it to the one with the lowest
 # serial number. With 1, ours win over KRunner and Spectacle, whose own settings
 # stay as they are and count again after uninstalling.
@@ -113,7 +155,7 @@ if [ "$uninstall" ]; then
     echo "Uninstalled."
     exit
 fi
-if [ -x "$search" ] && [ "${DISPLAY:-}" ]; then
+if [ -x "$search" ] && [ "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
     setsid -f "$search" --background >/dev/null 2>&1 < /dev/null
 fi
 echo "Installed."
@@ -124,6 +166,6 @@ fi
 if [ -x "$search" ] && [ -z "${SPOTLIGHT_KEY:-}" ]; then
     echo "Alt+Space now opens Spotlight instead of KRunner, which stays on Alt+F2."
 fi
-if [ "${XDG_SESSION_TYPE:-x11}" = wayland ]; then
-    echo "You are on Wayland, where this tool doesn't work. Log out and pick Plasma (X11)." >&2
+if [ "$wayland" ]; then
+    echo "Keys that belonged to another program change over the next time you log in."
 fi

@@ -1,12 +1,12 @@
 # area-screenshot
 
-macOS-style screenshots, screen recording and Spotlight search for KDE Plasma on
-X11. Press a shortcut, drag a box, and a small thumbnail slides into the corner.
+macOS-style screenshots, screen recording and Spotlight search for KDE Plasma, on
+Wayland and X11. Press a shortcut, drag a box, and a small thumbnail slides into the corner.
 
 ![Dragging a box takes a screenshot and a thumbnail slides in; then Space picks a whole window](images/demo.gif)
 
-**[Installation guide](INSTALL.md)** · works up to Plasma 6.7, the last version
-with X11
+**[Installation guide](INSTALL.md)** · Plasma 6.8 or newer on Wayland, or Plasma
+6.0 to 6.7 on X11
 
 ## Shortcuts
 
@@ -42,8 +42,9 @@ Drag a box and release the mouse to take the screenshot. While dragging:
 
 ![A window highlighted in blue under a camera cursor](images/window.png)
 
-Press **Win + Shift + 4**, then **Space**, then click a window. Anything
-covering the window is captured too.
+Press **Win + Shift + 4**, then **Space**, then click a window. On Wayland you get
+the window alone, even if something covers it. On X11, anything covering it is
+captured too.
 
 ### The thumbnail
 
@@ -76,7 +77,7 @@ whole screen, a window or an area, and records the whole screen or an area.
   computer, and hiding the mouse pointer.
 
 Videos are saved to the Desktop as MP4, at 60 frames per second. An NVIDIA card
-does the encoding if there is one.
+does the encoding if there is one. A recording covers one screen.
 
 ## Spotlight
 
@@ -97,11 +98,11 @@ It stays in memory to open quickly, using about 85 MB.
 
 ## Install
 
-You need KDE Plasma 6.0 to 6.7 on **X11**, PySide6, ffmpeg for recording, and
-Milou for Spotlight. On Arch:
+You need KDE Plasma 6.8 or newer on Wayland, or 6.0 to 6.7 on X11. On Arch:
 
 ```sh
-sudo pacman -S --needed git pyside6 ffmpeg milou
+sudo pacman -S --needed git pyside6 ffmpeg milou wl-clipboard gst-plugin-pipewire \
+    gst-plugins-good gst-plugins-bad
 git clone https://github.com/takeshicamilo/area-screenshot.git
 cd area-screenshot
 ./install.sh
@@ -143,9 +144,9 @@ With Mac keys on, **Win + Shift + S** is Save As, like on a Mac. Use **PrtSc** o
 
 ## Other X11 desktops
 
-The script itself doesn't depend on KDE. Bind `area-screenshot` to any key you
+On X11 the script itself doesn't depend on KDE. Bind `area-screenshot` to any key you
 like, with `--full` for the whole screen, `--clipboard` to copy, or `--toolbar`.
-This is untested outside KDE.
+This is untested outside KDE. On Wayland it needs KDE's KWin.
 
 ## License
 

@@ -5,22 +5,21 @@ installer needs no password.
 
 ## 1. Check that it will work
 
-You need **KDE Plasma 6 on X11**. Run this:
+Run this:
 
 ```sh
 echo "$XDG_SESSION_TYPE"; plasmashell --version
 ```
 
-It should print `x11` and a version from 6.0 to 6.7.
+| It prints | Does it work? |
+|---|---|
+| `wayland` and 6.8 or newer | Yes |
+| `x11` and 6.0 to 6.7 | Yes |
+| `wayland` and 6.7 or older | Update to Plasma 6.8, or log out and choose **Plasma (X11)** on the login screen |
 
-- **It prints `wayland`:** log out and choose **Plasma (X11)** on the login
-  screen, usually in a corner menu. If it isn't there, install the X11 session
-  from the table below.
-- **You have Plasma 6.8 or newer:** this tool doesn't work there. KDE removed the
-  X11 session in 6.8, and Wayland doesn't allow the way it captures the screen.
-
-> **Before a big system update:** moving to Plasma 6.8 removes the X11 session,
-> and this tool stops working with it.
+> **Moving from X11 to Plasma 6.8?** That update removes the X11 session. Run
+> `git pull` and `./install.sh` before or after it, and install the Wayland
+> packages below. Your shortcuts carry over.
 
 ## 2. Install the packages
 
@@ -29,29 +28,32 @@ It should print `x11` and a version from 6.0 to 6.7.
 | PySide6 | everything |
 | ffmpeg | recording the screen |
 | Milou | Spotlight |
+| wl-clipboard | copying pictures, on Wayland |
+| GStreamer with its PipeWire, good and bad plugins | recording the screen, on Wayland |
 
 **Arch, Manjaro, EndeavourOS**
 
 ```sh
-sudo pacman -S --needed git pyside6 ffmpeg milou
+sudo pacman -S --needed git pyside6 ffmpeg milou wl-clipboard gst-plugin-pipewire \
+    gst-plugins-good gst-plugins-bad
 ```
 
 **Fedora**
 
 ```sh
-sudo dnf install git python3-pyside6 ffmpeg-free plasma-milou
+sudo dnf install git python3-pyside6 ffmpeg-free plasma-milou wl-clipboard \
+    pipewire-gstreamer gstreamer1-plugins-good gstreamer1-plugins-bad-free \
+    gstreamer1-plugin-openh264
 ```
-
-The X11 session is `plasma-workspace-x11`.
 
 **Debian 13, Ubuntu**
 
 ```sh
 sudo apt install git ffmpeg milou python3-pyside6.qtwidgets python3-pyside6.qtquick \
-    python3-pyside6.qtqml python3-pyside6.qtdbus python3-pyside6.qtnetwork
+    python3-pyside6.qtqml python3-pyside6.qtdbus python3-pyside6.qtnetwork \
+    wl-clipboard gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
 ```
-
-On Ubuntu the X11 session is `plasma-session-x11`.
 
 Only Arch has been tested. On other systems package names can change between
 versions, so if one isn't found, search for its name with your package manager.
@@ -64,8 +66,9 @@ cd area-screenshot
 ./install.sh
 ```
 
-The installer lists every shortcut it sets. They work right away, without logging
-out.
+The installer lists every shortcut it sets. On X11 they all work right away. On
+Wayland, keys that another program was using, such as PrtSc and Alt + Space, change
+over the next time you log in.
 
 ## 4. Try it
 
@@ -93,7 +96,7 @@ The key settings are `AREA_KEY`, `AREA_CLIP_KEY`, `FULL_KEY`, `FULL_CLIP_KEY`,
 `TOOLBAR_KEY` and `SPOTLIGHT_KEY`. Settings aren't remembered, so repeat them when
 you update. You can also change the keys later in **System Settings → Shortcuts**.
 
-**Not a US keyboard?** KDE on X11 sees **Shift + 3, 4 and 5** as the symbols on
+**Not a US keyboard?** KDE sees **Shift + 3, 4 and 5** as the symbols on
 those keys, which are `#`, `$` and `%` on a US layout. On another layout, set the
 keys yourself in System Settings.
 
@@ -111,10 +114,13 @@ git pull
 ./install.sh --uninstall
 ```
 
-Spectacle and KRunner get their keys back. Your pictures and videos stay. Toolbar
+Spectacle and KRunner get their keys back at once. Your pictures and videos stay. Toolbar
 settings are in `~/.config/area-screenshot`, which you can delete.
 
 ## Troubleshooting
+
+**A shortcut still opens the old program.** On Wayland, log out and in once after
+installing.
 
 **A shortcut does nothing.** Look for it in System Settings → Shortcuts and check
 that no other app uses the same keys. Then run the command yourself to see any
@@ -135,6 +141,10 @@ so install the package from step 2.
 System Settings → Search → File Search, and give it a few minutes the first time.
 
 **Spotlight doesn't convert units or currencies.** Install `kdeplasma-addons`.
+
+**"Install ffmpeg and gst-plugin-pipewire", but they are installed.** No video
+encoder was found. Install the good and bad GStreamer plugins from step 2, and on
+Debian or Ubuntu the ugly ones.
 
 **The recording has no sound.** Sound is off at first. Choose **Options → Record
 sound** in the toolbar.
