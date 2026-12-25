@@ -14,7 +14,7 @@ echo "$XDG_SESSION_TYPE"; plasmashell --version
 | It prints | Does it work? |
 |---|---|
 | `wayland` and 6.8 or newer | Yes |
-| `x11` and 6.0 to 6.7 | Yes |
+| `x11` and 6.0 to 6.7 | Yes, except the Dock |
 | `wayland` and 6.7 or older | Update to Plasma 6.8, or log out and choose **Plasma (X11)** on the login screen |
 
 > **Moving from X11 to Plasma 6.8?** That update removes the X11 session. Run
@@ -80,20 +80,26 @@ over the next time you log in.
    buttons and press **Record**.
 3. Press **Win + Shift + 5** again to stop. The video is on your Desktop.
 4. Press **Win + Space** and type the name of an app, then **Enter**.
+5. Move the mouse over the Dock at the bottom of the screen, and click an app.
+
+**Is there a Plasma panel at the bottom?** The two would share that edge. To give it
+to the Dock, right-click the panel, choose **Show Panel Configuration**, and move the
+panel to the top or remove it.
 
 ## Options
 
 Choose your own keys, or leave parts out, by putting settings before the command:
 
 ```sh
-SPOTLIGHT=no ./install.sh               # screenshots and recording only
+DOCK=no ./install.sh                    # leave out the Dock
+SPOTLIGHT=no ./install.sh               # leave out Spotlight
 WINDOWS_KEYS=no ./install.sh            # leave PrtSc, Win+Shift+S and Win+Shift+R alone
 SPOTLIGHT_KEY='Meta+Space' ./install.sh # give Alt+Space back to KRunner
 AREA_KEY='Meta+F4, F9' ./install.sh     # several keys for one action
 ```
 
 The key settings are `AREA_KEY`, `AREA_CLIP_KEY`, `FULL_KEY`, `FULL_CLIP_KEY`,
-`TOOLBAR_KEY` and `SPOTLIGHT_KEY`. Settings aren't remembered, so repeat them when
+`TOOLBAR_KEY`, `SPOTLIGHT_KEY` and `DOCK_KEY`. Settings aren't remembered, so repeat them when
 you update. You can also change the keys later in **System Settings → Shortcuts**.
 
 **Not a US keyboard?** KDE sees **Shift + 3, 4 and 5** as the symbols on
@@ -108,6 +114,9 @@ git pull
 ./install.sh
 ```
 
+If you use the [Mac keys](README.md#optional-mac-keys-everywhere), run
+`./mac-keys/install.sh` again too.
+
 **Coming from area-screenshot?** That is this tool's old name. Your folder is still
 called `area-screenshot`, so use that in the first command. The installer removes the
 old version and keeps your toolbar settings.
@@ -118,8 +127,11 @@ old version and keeps your toolbar settings.
 ./install.sh --uninstall
 ```
 
-Spectacle and KRunner get their keys back at once. Your pictures and videos stay. Toolbar
-settings are in `~/.config/macish`, which you can delete.
+Spectacle and KRunner get their keys back at once. Your pictures and videos stay. The
+settings of the toolbar and the Dock are in `~/.config/macish`, which you can delete.
+
+If you chose the Genie effect, choose **Scale Effect** in the Dock's settings before
+uninstalling, because KWin keeps it.
 
 ## Troubleshooting
 
@@ -133,6 +145,7 @@ error:
 ```sh
 ~/.local/bin/macish --toolbar
 ~/.local/bin/spotlight
+~/.local/bin/dock
 ```
 
 **"Missing PySide6", but it is installed.** The tool uses the system's Python in
@@ -145,6 +158,13 @@ so install the package from step 2.
 System Settings → Search → File Search, and give it a few minutes the first time.
 
 **Spotlight doesn't convert units or currencies.** Install `kdeplasma-addons`.
+
+**The Dock was left out.** It needs Wayland, Plasma 6.8 or newer, and all the PySide6
+packages from step 2. Install them and run `./install.sh` again.
+
+**The Dock is gone.** It may be hidden: hold the mouse at the bottom edge, or press
+**Win + Alt + D**. If it isn't running, start it with `~/.local/bin/dock`. To close
+it until the next login, run `~/.local/bin/dock --quit`.
 
 **"Install ffmpeg and gst-plugin-pipewire", but they are installed.** No video
 encoder was found. Install the good and bad GStreamer plugins from step 2, and on

@@ -3,15 +3,19 @@
 # Override a shortcut: AREA_KEY='Meta+F4' ./install.sh   (several: 'Meta+F4, F9')
 # Leave out the Windows-style keys: WINDOWS_KEYS=no ./install.sh
 # Leave out the search window: SPOTLIGHT=no ./install.sh
+# Leave out the Dock: DOCK=no ./install.sh
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 bin="$HOME/.local/bin/macish"
 search="$HOME/.local/bin/spotlight"
+dock="$HOME/.local/bin/dock"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 apps="$data/applications"
 parts="$data/macish"
 config="${XDG_CONFIG_HOME:-$HOME/.config}"
 login="$config/autostart/macish-spotlight.desktop"
+dock_login="$config/autostart/macish-dock.desktop"
+dock_pages=(dock.qml dock-stack.qml dock-settings.qml)
 serials="${XDG_STATE_HOME:-$HOME/.local/state}/kglobalshortcutsstaterc"
 service=plasma-kglobalaccel.service
 wayland=; if [ "${XDG_SESSION_TYPE:-}" = wayland ]; then wayland=1; fi
@@ -32,6 +36,7 @@ entries=(
     "screenshot-toolbar|Screenshot and recording toolbar|\"$bin\" --toolbar|${TOOLBAR_KEY:-Meta+%$win_bar}"
 )
 search_entry="macish-spotlight|Spotlight search|\"$search\"|${SPOTLIGHT_KEY:-Meta+Space, Alt+Space}"
+dock_entry="macish-dock|Turn Dock hiding on or off|\"$dock\" --toggle-hiding|${DOCK_KEY:-Meta+Alt+D}"
 # Until December 2026 this tool was called area-screenshot.
 old=area-screenshot
 old_entry="$old-spotlight|||"
@@ -55,6 +60,21 @@ EOF
         echo "Leaving out Spotlight: it needs Milou and PySide6's Qt Quick. See INSTALL.md." >&2
         SPOTLIGHT=no
     fi
+    if [ "${DOCK:-yes}" != no ] && [ -z "$wayland" ]; then
+        echo "Leaving out the Dock: it needs Wayland, with Plasma 6.8 or newer." >&2
+        DOCK=no
+    elif [ "${DOCK:-yes}" != no ] && ! /usr/bin/python3 - 2>/dev/null <<'EOF'
+import ctypes, os
+import PySide6.QtDBus, PySide6.QtQml, PySide6.QtQuick
+from PySide6.QtCore import QLibraryInfo
+modules = QLibraryInfo.path(QLibraryInfo.LibraryPath.QmlImportsPath) + "/org/kde/"
+assert os.path.exists(modules + "taskmanager") and os.path.exists(modules + "kirigami")
+ctypes.CDLL("libLayerShellQtInterface.so.6")
+EOF
+    then
+        echo "Leaving out the Dock: it needs Plasma's task manager and PySide6's Qt Quick. See INSTALL.md." >&2
+        DOCK=no
+    fi
     command -v ffmpeg >/dev/null || echo "Install ffmpeg too if you want to record the screen." >&2
     if [ "$wayland" ]; then
         version=$(kwin_wayland --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
@@ -68,22 +88,28 @@ EOF
     fi
 fi
 
-add=() remove=("$old_entry") drop_search=
-if [ "$uninstall" ]; then
-    remove+=("${entries[@]}" "$search_entry") drop_search=1
-elif [ "${SPOTLIGHT:-yes}" = no ]; then
-    add=("${entries[@]}") remove+=("$search_entry") drop_search=1
+add=() remove=("$old_entry") drop_search= drop_dock=
+if [ "$uninstall" ]; then remove+=("${entries[@]}"); else add+=("${entries[@]}"); fi
+if [ "$uninstall" ] || [ "${SPOTLIGHT:-yes}" = no ]; then
+    remove+=("$search_entry") drop_search=1
 else
-    add=("${entries[@]}" "$search_entry")
+    add+=("$search_entry")
+fi
+if [ "$uninstall" ] || [ "${DOCK:-yes}" = no ]; then
+    remove+=("$dock_entry") drop_dock=1
+else
+    add+=("$dock_entry")
 fi
 
-# Spotlight stays in memory; stop the old copy before replacing it.
+# Spotlight and the Dock stay in memory; stop the old copies before replacing them.
 if [ -x "$search" ]; then "$search" --quit || true; fi
+busctl --user call macish.dock /dock macish.dock quit >/dev/null 2>&1 || true
 if [ "$uninstall" ]; then rm -f -- "$bin" "$parts/kwin.py"; fi
 if [ "$drop_search" ]; then
     rm -f -- "$search" "$parts/spotlight.qml" "$login"
-    rmdir -- "$parts" 2>/dev/null || true
 fi
+if [ "$drop_dock" ]; then rm -f -- "$dock" "${dock_pages[@]/#/$parts/}" "$dock_login"; fi
+rmdir -- "$parts" 2>/dev/null || true
 rm -f -- "$HOME/.local/bin/$old" "$data/$old/kwin.py" "$data/$old/spotlight.qml" "$config/autostart/$old-spotlight.desktop"
 rmdir -- "$data/$old" 2>/dev/null || true
 if [ -z "$uninstall" ] && [ -e "$config/$old/$old.conf" ] && [ ! -e "$config/macish/macish.conf" ]; then
@@ -118,6 +144,12 @@ for e in "${add[@]}"; do
         install -m755 spotlight "$search"
         install -m644 spotlight.qml "$parts/spotlight.qml"
         { desktop_file "$name" "$cmd --background" "$icon"; echo 'OnlyShowIn=KDE;'; } > "$login"
+    elif [ "$e" = "$dock_entry" ]; then
+        icon=user-desktop
+        mkdir -p "${dock_login%/*}"
+        install -m755 dock "$dock"
+        install -m644 "${dock_pages[@]}" "$parts/"
+        { desktop_file Dock "\"$dock\"" "$icon"; echo 'OnlyShowIn=KDE;'; } > "$dock_login"
     fi
     desktop_file "$name" "$cmd" "$icon" > "$apps/$file.desktop"
 done
@@ -169,6 +201,7 @@ fi
 if [ -x "$search" ] && [ "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
     setsid -f "$search" --background >/dev/null 2>&1 < /dev/null
 fi
+if [ -x "$dock" ] && [ "${WAYLAND_DISPLAY:-}" ]; then setsid -f "$dock" >/dev/null 2>&1 < /dev/null; fi
 echo "Installed."
 if [ "$win_area" ] && command -v spectacle >/dev/null; then
     echo "Print, Meta+Print, Meta+Shift+S and Meta+Shift+R now open this tool instead of Spectacle."

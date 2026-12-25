@@ -1,0 +1,857 @@
+#!/usr/bin/python3 -I
+"""macOS-style Dock for KDE Plasma on Wayland.
+
+Usage: dock                   start it (at login, or after --quit)
+       dock --settings        open its settings
+       dock --toggle-hiding   turn automatic hiding on or off
+       dock --quit            stop it
+
+dock.qml draws the Dock. The apps and windows in it come from KDE's own task manager
+library. This file does what QML can't: files, menus, the Trash, badges and settings.
+"""
+import configparser, hashlib, json, os, shlex, shutil, signal, subprocess, sys
+import xml.etree.ElementTree as ElementTree
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+PLACES = [HERE, os.path.join(HERE, "../share/macish")]
+if not os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "x11":
+    sys.exit("The Dock needs Wayland, with Plasma 6.8 or newer.")
+from PySide6.QtCore import (SLOT, ClassInfo, Property, QEvent, QFile, QFileSystemWatcher, QLocale, QMimeDatabase,
+                            QObject, QPoint, QProcess, QProcessEnvironment, QRect, QStandardPaths, QStorageInfo, Qt,
+                            QTimer, QUrl, Signal, Slot)
+from PySide6.QtDBus import QDBusConnection, QDBusMessage
+from PySide6.QtGui import (QDesktopServices, QGuiApplication, QIcon, QImage, QImageReader, QPainter, QRasterWindow,
+                           QRegion)
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickImageProvider
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
+sys.path += PLACES
+sys.dont_write_bytecode = True
+import kwin
+
+HOME = os.path.expanduser("~")
+CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share")
+CACHE = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+DATA_DIRS = [DATA] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+SAVED = os.path.join(CONFIG, "macish/dock.json")
+TRASH = os.path.join(DATA, "Trash/files")
+SERVICE, OBJECT = "macish.dock", "/dock"
+UNFINISHED = (".part", ".crdownload", ".download", ".tmp", ".aria2", ".opdownload")
+FILES = 200             # the most a folder in the Dock shows
+RECENT_FILES = 5
+EDGES = {"bottom": kwin.BOTTOM, "left": kwin.LEFT, "right": kwin.RIGHT}
+
+
+# ---------------------------------------------------------------- settings
+
+DEFAULTS = {
+    "position": "bottom",           # or left, right
+    "size": 52, "zoomed": 92,       # icons, and icons under the mouse
+    "magnify": True,
+    "autohide": False,
+    "minimizeToApp": False,         # or minimized windows get their own place
+    "clickMinimizes": False,        # clicking the app in front
+    "bounce": True,
+    "indicators": True,
+    "recentApps": True,
+    "follow": True,                 # move to the screen where the mouse pushes against the edge
+    "pinned": [], "recents": [],    # apps, as KDE writes them: applications:name.desktop
+    "places": [],                   # files and folders: {url, view, sort, look}
+}
+
+
+class SettingsBase(QObject):
+    def __init__(self):
+        super().__init__()
+        self.values, self.first = json.loads(json.dumps(DEFAULTS)), True
+        try:
+            with open(SAVED) as f:
+                saved = json.load(f)
+            self.values.update({k: v for k, v in saved.items() if k in DEFAULTS and type(v) is type(DEFAULTS[k])})
+            self.first = False
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError) as e:      # keep what may be worth repairing
+            print("Starting with new settings:", e, file=sys.stderr)
+            if os.path.exists(SAVED):
+                shutil.copy2(SAVED, SAVED + ".broken")
+        self.timer = QTimer(self, singleShot=True, interval=400)
+        self.timer.timeout.connect(self.save)
+
+    def put(self, name, value):
+        if hasattr(value, "toVariant"):
+            value = value.toVariant()
+        kind = type(DEFAULTS[name])
+        value = kind(round(value) if kind is int else value)
+        if self.values[name] != value:
+            self.values[name] = value
+            self.timer.start()
+            getattr(self, name + "Changed").emit()
+
+    def save(self):
+        self.timer.stop()
+        os.makedirs(os.path.dirname(SAVED), exist_ok=True)
+        with open(SAVED + ".new", "w") as f:
+            json.dump(self.values, f, indent=1, ensure_ascii=False)
+        os.replace(SAVED + ".new", SAVED)
+
+
+def settings_class():
+    """Every default becomes a property that QML can read, change and follow."""
+    body, kinds = {}, {str: str, int: int, bool: bool, list: "QVariantList"}
+    for name, default in DEFAULTS.items():
+        body[name + "Changed"] = Signal()
+        body[name] = Property(kinds[type(default)], lambda self, n=name: self.values[n],
+                              lambda self, value, n=name: self.put(n, value), notify=body[name + "Changed"])
+    return type("Settings", (SettingsBase,), body)
+
+
+Settings = settings_class()
+
+
+# ---------------------------------------------------------------- apps
+
+def desktop_file(url):
+    """The .desktop file behind applications:name.desktop, a path or a file address."""
+    url = str(url).split("?")[0]
+    if url.startswith("applications:"):
+        name = url.partition(":")[2].lstrip("/")
+        return next((p for p in (os.path.join(d, "applications", name) for d in DATA_DIRS) if os.path.exists(p)), "")
+    path = QUrl(url).toLocalFile() if url.startswith("file:") else url
+    return path if path.endswith(".desktop") and os.path.exists(path) else ""
+
+
+def launcher(url):
+    """The name KDE uses for an app, or "" if this isn't one."""
+    path = desktop_file(url)
+    if not path:
+        return ""
+    for d in DATA_DIRS:
+        apps = os.path.join(os.path.realpath(d), "applications") + "/"
+        if os.path.realpath(path).startswith(apps) and "/" not in os.path.realpath(path)[len(apps):]:
+            return "applications:" + os.path.basename(path)
+    return QUrl.fromLocalFile(path).toString() if entry(path) and entry(path)["exec"] else ""
+
+
+def entry(path):
+    """What a .desktop file says, in the user's language."""
+    file = configparser.RawConfigParser(strict=False, delimiters=("=",), comment_prefixes=("#",))
+    file.optionxform = str
+    try:
+        file.read(path, encoding="utf-8")
+        main = file["Desktop Entry"]
+    except (OSError, KeyError, configparser.Error, UnicodeDecodeError):
+        return None
+    lang = QLocale().name()
+
+    def text(section, key):
+        return next((section[k] for k in (f"{key}[{lang}]", f"{key}[{lang.split('_')[0]}]", key) if k in section), "")
+
+    actions = []
+    for name in filter(None, main.get("Actions", "").split(";")):
+        section = f"Desktop Action {name}"
+        if file.has_section(section) and file[section].get("Exec"):
+            actions.append({"name": text(file[section], "Name"), "exec": file[section]["Exec"]})
+    return {"name": text(main, "Name"), "icon": main.get("Icon", ""), "exec": main.get("Exec", ""), "actions": actions,
+            "hidden": main.get("Hidden", "").lower() == "true"}
+
+
+def command(text):
+    """An Exec line as arguments, without the places for files."""
+    try:
+        words = shlex.split(text)
+    except ValueError:
+        return []
+    return [w.replace("%%", "%") for w in words if not (len(w) == 2 and w[0] == "%" and w[1] != "%")]
+
+
+def recent_files(url):
+    """What an app opened lately, newest first, from the list all Linux apps share."""
+    path = desktop_file(url)
+    info = entry(path) if path else None
+    if not info:
+        return []
+    names = {os.path.basename(path)[:-len(".desktop")], os.path.basename((command(info["exec"]) or [""])[0])} - {""}
+    found = []
+    try:
+        for mark in ElementTree.parse(os.path.join(DATA, "recently-used.xbel")).getroot():
+            for app in mark.iter("{http://www.freedesktop.org/standards/desktop-bookmarks}application"):
+                file = QUrl(mark.get("href", "")).toLocalFile()
+                if app.get("name") in names and os.path.isfile(file):
+                    found.append((app.get("modified") or "", file))
+    except (OSError, ElementTree.ParseError):
+        return []
+    return [f for _, f in sorted(found, reverse=True)[:RECENT_FILES]]
+
+
+def default_apps():
+    """What the Dock starts with: the apps of Plasma's own taskbar, or a file manager, browser and terminal."""
+    def preferred(url):
+        if url != "preferred://browser":
+            return url
+        try:
+            name = subprocess.run(["xdg-settings", "get", "default-web-browser"], capture_output=True, text=True,
+                                  timeout=5).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            name = ""
+        return "applications:" + name if name else ""
+
+    found = []
+    try:
+        with open(os.path.join(CONFIG, "plasma-org.kde.plasma.desktop-appletsrc")) as f:
+            for line in f:
+                if line.startswith("launchers="):
+                    found += line.strip().partition("=")[2].split(",")
+    except OSError:
+        pass
+    found = found or ["applications:org.kde.dolphin.desktop", "preferred://browser", "applications:org.kde.konsole.desktop"]
+    found += ["applications:systemsettings.desktop"]
+    return list(dict.fromkeys(filter(None, (launcher(preferred(u)) for u in found))))
+
+
+# ---------------------------------------------------------------- files
+
+mimes = QMimeDatabase()
+FOLDERS = {"Desktop": "user-desktop", "Documents": "folder-documents", "Download": "folder-downloads",
+           "Music": "folder-music", "Pictures": "folder-pictures", "Movies": "folder-videos", "Home": "user-home"}
+
+
+def folder_icon(path):
+    for name, icon in FOLDERS.items():
+        if path == QStandardPaths.writableLocation(getattr(QStandardPaths, name + "Location")):
+            return icon
+    note = os.path.join(path, ".directory")
+    return (entry(note) or {}).get("icon") or "folder" if os.path.exists(note) else "folder"
+
+
+def picture(path, mime, size):
+    """A picture of the file's contents, if there is one ready to show."""
+    url = QUrl.fromLocalFile(path)
+    name = hashlib.md5(bytes(url.toEncoded())).hexdigest() + ".png"
+    for folder in ("x-large", "large", "normal"):
+        ready = os.path.join(CACHE, "thumbnails", folder, name)
+        if os.path.exists(ready):
+            return QUrl.fromLocalFile(ready).toString()
+    if mime.startswith("image/") and size < 40e6 and mime.encode() in PICTURES:
+        return url.toString(QUrl.FullyEncoded)
+    return ""
+
+
+PICTURES = {bytes(m) for m in QImageReader.supportedMimeTypes()}
+
+
+def describe(path):
+    """How a file looks in the Dock."""
+    name, folder = os.path.basename(path) or path, os.path.isdir(path)
+    info = {"path": path, "url": QUrl.fromLocalFile(path).toString(QUrl.FullyEncoded), "name": name, "folder": folder,
+            "icon": folder_icon(path) if folder else "", "picture": "", "kind": ""}
+    if folder:
+        return info
+    app = entry(path) if path.endswith(".desktop") else None
+    if app:
+        return info | {"name": app["name"] or name, "icon": app["icon"]}
+    mime = mimes.mimeTypeForFile(path, QMimeDatabase.MatchExtension)
+    try:
+        size = os.stat(path).st_size
+    except OSError:
+        size = 0
+    icon = next((i for i in (mime.iconName(), mime.genericIconName()) if QIcon.hasThemeIcon(i)), "unknown")
+    return info | {"icon": icon, "picture": picture(path, mime.name(), size), "kind": mime.comment()}
+
+
+def listing(path, order):
+    """The files in a folder: paths only, because describing them takes longer."""
+    found = []
+    try:
+        with os.scandir(path) as files:
+            for f in files:
+                if not f.name.startswith(".") and not f.name.endswith(UNFINISHED):
+                    try:
+                        found.append((f, f.stat()))
+                    except OSError:         # a link to nothing, or just deleted
+                        pass
+    except OSError:
+        return []
+    keys = {"added": lambda f: -f[1].st_ctime, "modified": lambda f: -f[1].st_mtime,
+            "name": lambda f: f[0].name.lower(),
+            "kind": lambda f: (not f[0].is_dir(), os.path.splitext(f[0].name)[1].lower(), f[0].name.lower())}
+    return [f.path for f, _ in sorted(found, key=keys.get(order, keys["added"]))]
+
+
+def trash_folders():
+    """Each disk can have a Trash of its own."""
+    yield TRASH
+    for disk in QStorageInfo.mountedVolumes():
+        if disk.isValid() and disk.isReady() and disk.rootPath() != "/":
+            yield os.path.join(disk.rootPath(), f".Trash-{os.getuid()}/files")
+            yield os.path.join(disk.rootPath(), f".Trash/{os.getuid()}/files")
+
+
+def has_files(path):
+    try:
+        with os.scandir(path) as files:
+            return any(True for _ in files)
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- windows
+
+class Pictures(QQuickImageProvider):
+    """Minimized windows, for image://window/<id> in QML."""
+
+    def __init__(self):
+        super().__init__(QQuickImageProvider.Image)
+        self.kept, self.nothing = {}, QImage(1, 1, QImage.Format_ARGB32_Premultiplied)
+        self.nothing.fill(Qt.transparent)
+
+    def requestImage(self, name, size, wanted):
+        return self.kept.get("{" + name.partition("?")[0] + "}", self.nothing)
+
+
+class Edge(QRasterWindow):
+    """One line of pixels at the edge of a screen without the Dock. Holding the mouse there brings it."""
+
+    def __init__(self, screen, edge, then):
+        super().__init__()
+        form = self.format()
+        form.setAlphaBufferSize(8)
+        self.setFormat(form)
+        self.setFlags(Qt.Tool | Qt.FramelessWindowHint)
+        self.setScreen(screen)
+        area, along = screen.geometry(), kwin.TOP | kwin.BOTTOM
+        if edge == "bottom":
+            along = kwin.LEFT | kwin.RIGHT
+        self.setGeometry(area.x(), area.y(), *((area.width(), 1) if edge == "bottom" else (1, area.height())))
+        self.timer = QTimer(self, singleShot=True, interval=450)
+        self.timer.timeout.connect(lambda: then(screen))
+        self.create()
+        kwin.layer(self, along | EDGES[edge], over_panels=True, panel=True)
+        self.show()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setCompositionMode(QPainter.CompositionMode_Source)
+        p.fillRect(QRect(0, 0, self.width(), self.height()), Qt.transparent)
+        p.end()
+
+    def event(self, e):
+        if e.type() == QEvent.Enter:
+            self.timer.start()
+        elif e.type() in (QEvent.Leave, QEvent.MouseButtonPress):
+            self.timer.stop()
+        return super().event(e)
+
+
+class Menu(QMenu):
+    """A menu from a list of entries. Holding Alt swaps an entry for its alternative, like on a Mac."""
+
+    def __init__(self, entries, title="", parent=None):
+        super().__init__(title, parent)
+        self.setMinimumWidth(170)
+        self.swaps = []
+        for e in entries:
+            if not e:
+                self.addSeparator()
+                continue
+            text = self.label(e["text"])
+            if "menu" in e:
+                self.addMenu(Menu(e["menu"], text, self)).setIcon(QIcon.fromTheme(e.get("icon", "")))
+                continue
+            if "path" in e:                     # a folder, read when it opens
+                sub = self.addMenu(Folder(e["path"], e.get("sort", "name"), text, self))
+                sub.setIcon(QIcon.fromTheme(e.get("icon", "")))
+                continue
+            a = self.addAction(text)
+            a.setEnabled(e.get("enabled", True))
+            if e.get("icon"):
+                a.setIcon(QIcon.fromTheme(e["icon"]))
+            if "checked" in e:
+                a.setCheckable(True)
+                a.setChecked(e["checked"])
+            a.setData(e.get("id", -1))
+            if "alt" in e:
+                self.swaps.append((a, e, e["alt"]))
+
+    @staticmethod
+    def label(text):
+        text = " ".join(str(text).split())
+        return (text if len(text) < 60 else text[:42].rstrip() + "…" + text[-14:].lstrip()).replace("&", "&&")
+
+    def swap(self, on):
+        for action, normal, other in self.swaps:
+            now = other if on else normal
+            action.setText(self.label(now["text"]))
+            action.setData(now["id"])
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Alt:
+            self.swap(True)
+        super().keyPressEvent(e)
+
+    def keyReleaseEvent(self, e):
+        if e.key() == Qt.Key_Alt:
+            self.swap(False)
+        super().keyReleaseEvent(e)
+
+
+class Folder(QMenu):
+    def __init__(self, path, order, title, parent=None):
+        super().__init__(title, parent)
+        self.path, self.order, self.filled = path, order, False
+        self.aboutToShow.connect(self.fill)
+
+    def fill(self):
+        if self.filled:
+            return
+        self.filled = True
+        paths = listing(self.path, self.order)
+        for path in paths[:40]:
+            info = describe(path)
+            if info["folder"]:
+                self.addMenu(Folder(path, self.order, Menu.label(info["name"]), self)).setIcon(QIcon.fromTheme(info["icon"]))
+            else:
+                self.addAction(QIcon.fromTheme(info["icon"]), Menu.label(info["name"]), lambda p=path: open_file(p))
+        self.addSeparator()
+        more = f"{len(paths) - 40} More in File Manager" if len(paths) > 40 else "Open in File Manager"
+        self.addAction(more, lambda: open_file(self.path))
+
+
+def open_file(path):
+    QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+
+# ---------------------------------------------------------------- what QML can ask for
+
+class Helper(QObject):
+    chosen = Signal(int)                # an entry of the menu
+    menuClosed = Signal()
+    captured = Signal(str)              # the picture of a minimized window is ready
+    badgesChanged = Signal()
+    trashChanged = Signal()
+    folderChanged = Signal(str, bool)   # path, and whether something new is in it
+    genieChanged = Signal()
+    blurredChanged = Signal()
+    settingsWanted = Signal()
+    screenWanted = Signal()
+
+    def __init__(self, app, settings):
+        super().__init__()
+        self.app, self.settings, self.pictures = app, settings, Pictures()
+        self.win, self.current, self.edges, self._menu, self._badges = None, None, [], None, {}
+        self._blurred, self.counts, self._genie = False, {}, None
+        self.bar = None
+        try:
+            os.makedirs(TRASH, mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+        self.watcher = QFileSystemWatcher([TRASH], self)
+        self.watcher.directoryChanged.connect(self.changed)
+        self.later = QTimer(self, singleShot=True, interval=300)
+        self.later.timeout.connect(self.look)
+        self.touched, self._full = set(), any(map(has_files, trash_folders()))
+        QDBusConnection.sessionBus().connect("", "", "com.canonical.Unity.LauncherEntry", "Update", self,
+                                             SLOT("badge(QString,QVariantMap)"))
+
+    # -- the window
+
+    blurred = Property(bool, lambda self: self._blurred, notify=blurredChanged)
+
+    def check_blur(self):               # Qt hears from KWin a moment after starting
+        if self._blurred != kwin.can_blur():
+            self._blurred = not self._blurred
+            self.bar = None
+            self.blurredChanged.emit()
+
+    def screen(self):
+        """The screen the Dock is on, or the main one."""
+        return next((s for s in QGuiApplication.screens() if s.name() == self.current), QGuiApplication.primaryScreen())
+
+    def edge(self):
+        return self.settings.values["position"]
+
+    def around(self):
+        return EDGES[self.edge()] | (kwin.LEFT | kwin.RIGHT if self.edge() == "bottom" else kwin.TOP | kwin.BOTTOM)
+
+    @Slot(int, int)
+    def place(self, depth, space):
+        """Put the Dock at its edge. depth: the window, with room for magnified icons. space: what it keeps free."""
+        screen, edge = self.screen(), self.edge()
+        area = screen.geometry()
+        self.win.hide()
+        self.win.setScreen(screen)
+        size = (area.width(), depth) if edge == "bottom" else (depth, area.height())
+        self.win.setGeometry(area.right() + 1 - depth if edge == "right" else area.x(),
+                             area.bottom() + 1 - depth if edge == "bottom" else area.y(), *size)
+        self.win.create()
+        kwin.layer(self.win, self.around(), over_panels=False, reserve=space, panel=True)
+        self.win.show()
+        self.bar = None
+        for ms in (0, 300, 1000, 3000):
+            QTimer.singleShot(ms, self.check_blur)
+        self.watch_edges()
+
+    @Slot(int)
+    def reserve(self, space):
+        kwin.reserve(self.win, space)
+
+    @Slot("QVariantList", "QVariantList", int)
+    def shape(self, rects, bar, radius):
+        """Only the Dock itself takes the mouse, and only the bar is blurred."""
+        mask = QRegion()
+        for x, y, w, h in rects:
+            mask += QRect(int(x), int(y), max(1, int(w)), max(1, int(h)))
+        self.win.setMask(mask)
+        if self._blurred:
+            region = rounded(*map(int, bar), radius)
+            if region != self.bar:
+                self.bar = region
+                kwin.blur(self.win, region)
+
+    @Slot("QQuickWindow*", int, int, int)
+    def blur(self, window, w, h, radius):
+        if self._blurred:
+            kwin.blur(window, rounded(0, 0, w, h, radius))
+
+    @Slot("QQuickWindow*", int)
+    def overlay(self, window, space):
+        """A see-through window over the whole screen, lined up with the Dock, for an icon being dragged."""
+        edge, area = self.edge(), self.screen().geometry()
+        window.hide()
+        window.setScreen(self.screen())
+        window.resize(area.size())
+        window.create()
+        out = {"bottom": (0, 0, 0, -space), "left": (-space, 0, 0, 0), "right": (0, 0, -space, 0)}[edge]
+        kwin.layer(window, self.around(), out, over_panels=False)
+        window.show()
+
+    def watch_edges(self):
+        for e in self.edges:
+            e.close()
+            e.deleteLater()
+        self.edges = []
+        if self.settings.values["follow"]:
+            self.edges = [Edge(s, self.edge(), self.move) for s in QGuiApplication.screens() if s != self.screen()]
+
+    def move(self, screen):
+        self.current = screen.name()
+        self.screenWanted.emit()
+
+    @Slot(str, bool)
+    def capture(self, window, again):
+        """Take the picture of a minimized window. KWin still knows what it looks like."""
+        if again or window not in self.pictures.kept:
+            try:
+                picture = kwin.window_picture(window).toImage()
+            except kwin.Unsupported:
+                return
+            picture.setDevicePixelRatio(1)
+            self.pictures.kept[window] = picture.scaled(320, 320, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self.captured.emit(window)
+
+    @Slot(str)
+    def forget(self, window):
+        self.pictures.kept.pop(window, None)
+
+    @Slot("QStringList")
+    def showWindows(self, windows):
+        """KWin's overview of the windows of one app."""
+        self.call("org.kde.KWin", "/org/kde/KWin/Effect/WindowView1", "org.kde.KWin.Effect.WindowView1", "activate", windows)
+
+    def call(self, service, path, interface, method, *args):
+        m = QDBusMessage.createMethodCall(service, path, interface, method)
+        m.setArguments(list(args))
+        QDBusConnection.sessionBus().send(m)
+
+    @Slot(int)
+    def forceQuit(self, pid):
+        if pid > 1 and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    # -- minimizing: genie is KWin's "magic lamp" effect
+
+    def _get_genie(self):
+        if self._genie is None:
+            answer = subprocess.run(["kreadconfig6", "--file", "kwinrc", "--group", "Plugins", "--key",
+                                     "magiclampEnabled"], capture_output=True, text=True).stdout.strip()
+            self._genie = answer == "true"
+        return self._genie
+
+    def _set_genie(self, on):
+        if on == self._get_genie():
+            return
+        self._genie = on
+        for effect, enabled in (("squash", not on), ("magiclamp", on)):
+            subprocess.run(["kwriteconfig6", "--file", "kwinrc", "--group", "Plugins", "--key", effect + "Enabled",
+                            "--type", "bool", str(enabled).lower()])
+            self.call("org.kde.KWin", "/Effects", "org.kde.kwin.Effects", "loadEffect" if enabled else "unloadEffect", effect)
+        self.genieChanged.emit()
+
+    genie = Property(bool, _get_genie, _set_genie, notify=genieChanged)
+
+    # -- menus
+
+    @Slot(str, QPoint, str)
+    def menu(self, entries, at, edge):
+        """Open a menu beside a point of the Dock, away from the edge of the screen."""
+        if self._menu:
+            self._menu.close()
+        m = self._menu = Menu(json.loads(entries))
+        m.triggered.connect(lambda a: a.data() is not None and self.chosen.emit(a.data()))
+        m.setAttribute(Qt.WA_TranslucentBackground)     # before it has a window, or its corners are black
+        m.winId()
+        m.windowHandle().setTransientParent(self.win)
+        size, area = m.sizeHint(), self.win.screen().geometry()
+        x, y = self.win.x() + at.x(), self.win.y() + at.y()
+        x = {"bottom": x - size.width() // 2, "left": x, "right": x - size.width()}[edge]
+        y = y - size.height() if edge == "bottom" else y - size.height() // 2
+        x = max(area.left() + 4, min(x, area.right() - size.width() - 4))
+        y = max(area.top() + 4, min(y, area.bottom() - size.height() - 4))
+        m.aboutToHide.connect(self.menuClosed)
+        m.popup(QPoint(x, y))
+
+    # -- apps
+
+    @Slot(str, result="QVariantMap")
+    def appInfo(self, url):
+        """What the menu of an app needs."""
+        path = desktop_file(url)
+        info = entry(path) if path else None
+        if not info:
+            return {}
+        return {"name": info["name"], "path": path, "actions": [a["name"] for a in info["actions"]],
+                "recent": [{"path": f, "name": os.path.basename(f), "url": QUrl.fromLocalFile(f).toString(),
+                            "icon": describe(f)["icon"]} for f in recent_files(url)],
+                "login": self.at_login(path)}
+
+    @Slot(str, int)
+    def runAction(self, url, number):
+        words = command(entry(desktop_file(url))["actions"][number]["exec"])
+        if words:
+            kwin.activation_token(self.win, lambda token: self.start(words, token))
+
+    def start(self, words, token=""):
+        p = QProcess()
+        env = QProcessEnvironment.systemEnvironment()
+        if token:
+            env.insert("XDG_ACTIVATION_TOKEN", token)
+        p.setProcessEnvironment(env)
+        p.setProgram(words[0])
+        p.setArguments(words[1:])
+        p.setWorkingDirectory(HOME)
+        p.setStandardOutputFile(QProcess.nullDevice())
+        p.setStandardErrorFile(QProcess.nullDevice())
+        p.startDetached()
+
+    @staticmethod
+    def at_login(path):
+        info = entry(os.path.join(CONFIG, "autostart", os.path.basename(path)))
+        return bool(info) and not info["hidden"]
+
+    @Slot(str, bool)
+    def setLogin(self, url, on):
+        """Turning it off keeps the file, which the user may have changed, and only marks it."""
+        source = desktop_file(url)
+        target = os.path.join(CONFIG, "autostart", os.path.basename(source))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if not os.path.exists(target):
+            shutil.copyfile(source, target)
+        with open(target, encoding="utf-8") as f:
+            lines = [line for line in f.read().splitlines() if not line.replace(" ", "").startswith("Hidden=")]
+        if not on:
+            lines.insert(next(i for i, line in enumerate(lines) if line.strip() == "[Desktop Entry]") + 1, "Hidden=true")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+    @Slot(str, result=str)
+    def launcher(self, url):
+        return launcher(url)
+
+    @Slot(str, "QVariantMap")
+    def badge(self, app, values):
+        """Apps announce unread messages and progress this way, first seen in Ubuntu's Unity."""
+        name = "applications:" + app.partition("://")[2]
+        self._badges[name] = self._badges.get(name, {}) | {k: v for k, v in values.items() if k in (
+            "count", "count-visible", "progress", "progress-visible", "urgent")}
+        self.badgesChanged.emit()
+
+    badges = Property("QVariantMap", lambda self: self._badges, notify=badgesChanged)
+
+    # -- files and folders
+
+    @Slot(str, result="QVariantMap")
+    def file(self, url):
+        path = QUrl(url).toLocalFile()
+        return describe(path) if path and os.path.exists(path) else {}
+
+    @Slot(str, str, int, result="QVariantList")
+    def files(self, url, order, most):
+        return [describe(p) for p in listing(QUrl(url).toLocalFile(), order)[:most or FILES]]
+
+    @Slot("QStringList")
+    def watch(self, urls):
+        wanted = {TRASH} | {p for p in (QUrl(u).toLocalFile() for u in urls) if os.path.isdir(p)}
+        now = set(self.watcher.directories())
+        if now - wanted:
+            self.watcher.removePaths(list(now - wanted))
+        if wanted - now:
+            self.watcher.addPaths(list(wanted - now))
+        self.counts = {p: set(listing(p, "name")) for p in wanted - {TRASH}}
+
+    def changed(self, path):
+        self.touched.add(path)
+        self.later.start()              # one signal for a burst of changes
+
+    def look(self):
+        paths, self.touched = self.touched, set()
+        for path in paths:
+            if path == TRASH:
+                self.checkTrash()
+            else:
+                now = set(listing(path, "name"))
+                new, self.counts[path] = bool(now - self.counts.get(path, set())), now
+                self.folderChanged.emit(path, new)
+
+    @Slot(str)
+    def open(self, url):
+        QDesktopServices.openUrl(QUrl(url))
+
+    @Slot(str)
+    def reveal(self, url):
+        url = QUrl.fromLocalFile(url).toString(QUrl.FullyEncoded) if url.startswith("/") else url
+        self.call("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1",
+                  "ShowItems", [url], "")
+
+    @Slot("QStringList", str)
+    def moveInto(self, urls, folder):
+        """KDE's own copier: it shows progress, and asks before replacing anything."""
+        target = os.path.realpath(QUrl(folder).toLocalFile())
+        paths = {u: os.path.realpath(QUrl(u).toLocalFile() or "/") for u in urls}
+        urls = [u for u, path in paths.items() if path != target and os.path.dirname(path) != target]
+        if urls:
+            self.start(["kioclient", "move", *urls, folder])
+
+    # -- Trash
+
+    trashFull = Property(bool, lambda self: self._full, notify=trashChanged)
+
+    @Slot()
+    def checkTrash(self):
+        full = any(map(has_files, trash_folders()))
+        if full != self._full:
+            self._full = full
+            self.trashChanged.emit()
+
+    @Slot("QStringList")
+    def trash(self, urls):
+        failed = [u for u in urls if not (QUrl(u).isLocalFile() and QFile(QUrl(u).toLocalFile()).moveToTrash())]
+        if failed:
+            self.start(["kioclient", "move", *failed, "trash:/"])
+        self.checkTrash()
+
+    @Slot()
+    def emptyTrash(self):
+        box = QMessageBox(QMessageBox.Warning, "Empty Trash",
+                          "Are you sure you want to permanently erase the items in the Trash?")
+        box.setInformativeText("You can't undo this action.")
+        box.setOption(QMessageBox.Option.DontUseNativeDialog)   # KDE's own would erase everything on Enter
+        erase = box.addButton("Empty Trash", QMessageBox.DestructiveRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        cancel.setFocus()
+        box.exec()
+        if box.clickedButton() is erase:
+            tool = next(([t, "--empty"] for t in ("ktrash6", "ktrash") if shutil.which(t)), ["gio", "trash", "--empty"])
+            p = QProcess(self)
+            p.finished.connect(lambda *_: (self.checkTrash(), p.deleteLater()))
+            p.start(tool[0], tool[1:])
+
+
+@ClassInfo({"D-Bus Interface": SERVICE})
+class Requests(QObject):
+    """What the commands dock --quit, --settings and --toggle-hiding reach in the running copy."""
+
+    def __init__(self, helper):
+        super().__init__()
+        self.helper = helper
+
+    @Slot()
+    def quit(self):
+        self.helper.settings.save()
+        QTimer.singleShot(50, lambda: os._exit(0))          # after the answer has left
+
+    @Slot()
+    def showSettings(self):
+        self.helper.settingsWanted.emit()
+
+    @Slot()
+    def toggleHiding(self):
+        self.helper.settings.autohide = not self.helper.settings.autohide
+
+
+def rounded(x, y, w, h, r):
+    r = max(0, min(r, w // 2, h // 2))
+    region = QRegion(x, y + r, w, h - 2 * r)
+    for i in range(r):                  # rounded corners, one line at a time
+        inset = int(round(r - (r * r - (r - i - .5) ** 2) ** .5))
+        region += QRegion(x + inset, y + i, w - 2 * inset, 1)
+        region += QRegion(x + inset, y + h - 1 - i, w - 2 * inset, 1)
+    return region
+
+
+def main():
+    ask = {"--quit": "quit", "--settings": "showSettings", "--toggle-hiding": "toggleHiding"}
+    unknown = [a for a in sys.argv[1:] if a not in ask]
+    if unknown:
+        sys.exit(__doc__.strip() if unknown == ["--help"] else f"Unknown option: {unknown[0]}\n\n{__doc__.strip()}")
+    wanted = next((ask[a] for a in sys.argv[1:]), None)
+    app = QApplication(sys.argv[:1] + ["-platform", "wayland"])
+    app.setApplicationName("dock")
+    app.setDesktopFileName("macish-dock")
+    app.setQuitOnLastWindowClosed(False)
+    app.setQuitLockEnabled(False)               # finished background jobs must not quit the program
+    bus = QDBusConnection.sessionBus()
+    if not bus.registerService(SERVICE):        # already running
+        if wanted:
+            kwin.ask(OBJECT, SERVICE, wanted, service=SERVICE)
+        return
+    if wanted == "quit":
+        return
+    settings = Settings()
+    if settings.first:
+        settings.pinned = default_apps()
+        downloads = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
+        if os.path.isdir(downloads) and downloads != HOME:
+            settings.places = [{"url": QUrl.fromLocalFile(downloads).toString()}]
+        settings.save()
+    helper = Helper(app, settings)
+    requests = Requests(helper)
+    bus.registerObject(OBJECT, requests, QDBusConnection.ExportAllSlots)
+    engine = QQmlApplicationEngine()
+    engine.addImageProvider("window", helper.pictures)
+    engine.rootContext().setContextProperty("helper", helper)
+    engine.rootContext().setContextProperty("settings", settings)
+    pages = [os.path.join(p, "dock.qml") for p in PLACES]
+    engine.load(next(filter(os.path.exists, pages), pages[0]))
+    if not engine.rootObjects():
+        sys.exit("The Dock needs KDE's task manager and Kirigami components (package: plasma-workspace).")
+    win = helper.win = engine.rootObjects()[0]
+    again = QTimer(app, singleShot=True, interval=300)     # screens come and go in bursts
+    again.timeout.connect(lambda: win.metaObject().invokeMethod(win, "place"))
+    for signal_ in (app.screenAdded, app.screenRemoved, app.primaryScreenChanged):
+        signal_.connect(lambda *_: again.start())
+    settings.followChanged.connect(helper.watch_edges)
+    win.metaObject().invokeMethod(win, "start")
+    if wanted:
+        QTimer.singleShot(500, getattr(requests, wanted))
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    code = app.exec()
+    settings.save()
+    os._exit(code)          # KDE's libraries crash in their own cleanup after Python's
+
+
+main()
