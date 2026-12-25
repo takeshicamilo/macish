@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 app="$HOME/.config/keyd/app.conf"           # the path keyd-application-mapper reads
 autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/keyd-application-mapper.desktop"
-mark='area-screenshot mac-keys'
+mark='\(macish\|area-screenshot\) mac-keys'      # the second is this tool's old name
 die() { echo "$*" >&2; exit 1; }
 as_root() { if [ -t 0 ]; then sudo "$@"; else pkexec "$@"; fi; }
 

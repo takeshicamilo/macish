@@ -11,7 +11,7 @@ web, bookmarks, power actions. One copy stays in the background so it opens inst
 import fcntl, os, socket, sys, time
 
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-SOCKET = os.path.join(RUNTIME, "area-screenshot-spotlight.sock")
+SOCKET = os.path.join(RUNTIME, "macish-spotlight.sock")
 
 
 def tell(message):
@@ -64,7 +64,7 @@ from PySide6.QtGui import QCursor, QGuiApplication, QRegion
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWidgets import QApplication
 HERE = os.path.dirname(os.path.realpath(__file__))
-PLACES = [HERE, os.path.join(HERE, "../share/area-screenshot")]
+PLACES = [HERE, os.path.join(HERE, "../share/macish")]
 if WAYLAND:
     sys.path += PLACES
     sys.dont_write_bytecode = True

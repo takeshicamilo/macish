@@ -1,12 +1,26 @@
-# area-screenshot
+# Macish
 
-macOS-style screenshots, screen recording and Spotlight search for KDE Plasma, on
-Wayland and X11. Press a shortcut, drag a box, and a small thumbnail slides into the corner.
+The Mac features you miss, on Linux: macOS-style screenshots, screen recording,
+Spotlight search and Command-key shortcuts for KDE Plasma, on Wayland and X11.
 
 ![Dragging a box takes a screenshot and a thumbnail slides in; then Space picks a whole window](images/demo.gif)
 
 **[Installation guide](INSTALL.md)** · Plasma 6.8 or newer on Wayland, or Plasma
 6.0 to 6.7 on X11
+
+## What it does
+
+- **[Screenshots](#screenshots)** of an area, a window or the whole screen, saved
+  or copied, with a thumbnail you can open or drag into another app
+- **[Screen recording](#recording-the-screen)** at 60 frames per second, with sound,
+  a timer and a toolbar like the one on a Mac
+- **[Spotlight](#spotlight)** to find apps, files, settings and open windows, and
+  to do sums
+- **[Mac keys](#optional-mac-keys-everywhere)**, if you want them: ⌘ C, ⌘ V, ⌘ Q and
+  the others in every app
+
+Macish was called area-screenshot until December 2026. If you have the old version,
+[updating](INSTALL.md#update) moves you to the new name.
 
 ## Shortcuts
 
@@ -24,6 +38,11 @@ and **Command ⌘** on a Mac keyboard; KDE calls it Meta.
 
 These keys open this tool even if Spectacle or KRunner uses them too. KRunner is
 still on **Alt + F2**.
+
+## Screenshots
+
+Pictures are PNG files. With several monitors, saving the whole screen makes one
+file for each, and copying it takes the monitor with the mouse.
 
 ### Selecting an area
 
@@ -54,7 +73,7 @@ It stays for five seconds, or as long as the mouse is over it.
 
 - **Click** it to open the picture
 - **Drag** it into another app, such as a chat or a file manager
-- **Swipe it right**, or right-click it, to dismiss it
+- **Swipe it right**, with the mouse or two fingers, or right-click it, to dismiss it
 
 The picture is already saved when the thumbnail appears, so dismissing it never
 loses anything.
@@ -73,11 +92,15 @@ whole screen, a window or an area, and records the whole screen or an area.
 - Press **Record** or **Enter** to start. A thin red frame marks the recorded area
   and isn't in the video.
 - Press **Win + Shift + 5** again to stop, or click the red icon in the tray.
-- **Options** has a 5 or 10 second timer, sound from the microphone or the
-  computer, and hiding the mouse pointer.
+- **Options** has a 5 or 10 second timer, which also works for screenshots, sound
+  from the microphone or the computer, and hiding the mouse pointer. It also sets
+  whether the toolbar saves screenshots or copies them.
 
 Videos are saved to the Desktop as MP4, at 60 frames per second. An NVIDIA card
 does the encoding if there is one. A recording covers one screen.
+
+If a crash or logging out cuts a recording short, the next time you open the toolbar
+it is repaired and saved to the Desktop.
 
 ## Spotlight
 
@@ -103,8 +126,8 @@ You need KDE Plasma 6.8 or newer on Wayland, or 6.0 to 6.7 on X11. On Arch:
 ```sh
 sudo pacman -S --needed git pyside6 ffmpeg milou wl-clipboard gst-plugin-pipewire \
     gst-plugins-good gst-plugins-bad
-git clone https://github.com/takeshicamilo/area-screenshot.git
-cd area-screenshot
+git clone https://github.com/takeshicamilo/macish.git
+cd macish
 ./install.sh
 ```
 
@@ -144,8 +167,8 @@ With Mac keys on, **Win + Shift + S** is Save As, like on a Mac. Use **PrtSc** o
 
 ## Other X11 desktops
 
-On X11 the script itself doesn't depend on KDE. Bind `area-screenshot` to any key you
-like, with `--full` for the whole screen, `--clipboard` to copy, or `--toolbar`.
+On X11 the script itself doesn't depend on KDE. Bind `macish` to any key you like,
+with `--full` for the whole screen, `--clipboard` to copy, or `--toolbar`.
 This is untested outside KDE. On Wayland it needs KDE's KWin.
 
 ## License

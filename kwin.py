@@ -11,7 +11,7 @@ RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 WINDOWS_SCRIPT = """
 const shown = workspace.stackingOrder.filter(w => !w.minimized && !w.hidden && !w.desktopWindow && !w.dock && !w.onScreenDisplay
     && (w.onAllDesktops || w.desktops.includes(workspace.currentDesktop)));
-callDBus("%s", "/windows", "area.screenshot", "answer", JSON.stringify(shown.reverse().map(w =>
+callDBus("%s", "/windows", "macish.windows", "answer", JSON.stringify(shown.reverse().map(w =>
     [w.frameGeometry.x, w.frameGeometry.y, w.frameGeometry.width, w.frameGeometry.height, String(w.internalId)])));
 """
 
@@ -80,7 +80,7 @@ def blur(window, region):
 
 # ---------------------------------------------------------------- asking KWin
 
-@ClassInfo({"D-Bus Interface": "area.screenshot"})
+@ClassInfo({"D-Bus Interface": "macish.windows"})
 class _Answer(QObject):
     def __init__(self):
         super().__init__()
@@ -129,7 +129,7 @@ def active_screen():
 def windows():
     """Visible windows as (rectangle, id), topmost first."""
     bus, answer = QDBusConnection.sessionBus(), _Answer()
-    name, path = f"area-screenshot-{os.getpid()}", os.path.join(RUNTIME, f"area-screenshot-{os.getpid()}.js")
+    name, path = f"macish-{os.getpid()}", os.path.join(RUNTIME, f"macish-{os.getpid()}.js")
     bus.registerObject("/windows", answer, QDBusConnection.ExportAllSlots)
     try:
         with open(path, "w") as f:

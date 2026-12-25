@@ -1,4 +1,4 @@
-# Installation guide
+# Installing Macish
 
 It takes about two minutes. Everything goes into your home folder, so the
 installer needs no password.
@@ -61,8 +61,8 @@ versions, so if one isn't found, search for its name with your package manager.
 ## 3. Install the tool
 
 ```sh
-git clone https://github.com/takeshicamilo/area-screenshot.git
-cd area-screenshot
+git clone https://github.com/takeshicamilo/macish.git
+cd macish
 ./install.sh
 ```
 
@@ -103,10 +103,14 @@ keys yourself in System Settings.
 ## Update
 
 ```sh
-cd area-screenshot
+cd macish
 git pull
 ./install.sh
 ```
+
+**Coming from area-screenshot?** That is this tool's old name. Your folder is still
+called `area-screenshot`, so use that in the first command. The installer removes the
+old version and keeps your toolbar settings.
 
 ## Uninstall
 
@@ -115,7 +119,7 @@ git pull
 ```
 
 Spectacle and KRunner get their keys back at once. Your pictures and videos stay. Toolbar
-settings are in `~/.config/area-screenshot`, which you can delete.
+settings are in `~/.config/macish`, which you can delete.
 
 ## Troubleshooting
 
@@ -127,7 +131,7 @@ that no other app uses the same keys. Then run the command yourself to see any
 error:
 
 ```sh
-~/.local/bin/area-screenshot --toolbar
+~/.local/bin/macish --toolbar
 ~/.local/bin/spotlight
 ```
 
@@ -155,5 +159,5 @@ sound** in the toolbar.
 **The Mac keys do something odd.** Press **Backspace + Escape + Enter** to stop
 keyd, then see [Mac keys](README.md#optional-mac-keys-everywhere).
 
-Still stuck? [Open an issue](https://github.com/takeshicamilo/area-screenshot/issues)
+Still stuck? [Open an issue](https://github.com/takeshicamilo/macish/issues)
 with your distribution, the output of the two commands in step 1, and any error.

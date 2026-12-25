@@ -5,12 +5,13 @@
 # Leave out the search window: SPOTLIGHT=no ./install.sh
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
-bin="$HOME/.local/bin/area-screenshot"
+bin="$HOME/.local/bin/macish"
 search="$HOME/.local/bin/spotlight"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 apps="$data/applications"
-parts="$data/area-screenshot"
-login="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/area-screenshot-spotlight.desktop"
+parts="$data/macish"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+login="$config/autostart/macish-spotlight.desktop"
 serials="${XDG_STATE_HOME:-$HOME/.local/state}/kglobalshortcutsstaterc"
 service=plasma-kglobalaccel.service
 wayland=; if [ "${XDG_SESSION_TYPE:-}" = wayland ]; then wayland=1; fi
@@ -30,7 +31,10 @@ entries=(
     "screenshot-full-clipboard|Screenshot screen to clipboard|\"$bin\" --full --clipboard|${FULL_CLIP_KEY:-Meta+Ctrl+#}"
     "screenshot-toolbar|Screenshot and recording toolbar|\"$bin\" --toolbar|${TOOLBAR_KEY:-Meta+%$win_bar}"
 )
-search_entry="area-screenshot-spotlight|Spotlight search|\"$search\"|${SPOTLIGHT_KEY:-Meta+Space, Alt+Space}"
+search_entry="macish-spotlight|Spotlight search|\"$search\"|${SPOTLIGHT_KEY:-Meta+Space, Alt+Space}"
+# Until December 2026 this tool was called area-screenshot.
+old=area-screenshot
+old_entry="$old-spotlight|||"
 uninstall=; if [ "${1:-}" = --uninstall ]; then uninstall=1; fi
 
 for c in kwriteconfig6 kbuildsycoca6 systemctl busctl; do
@@ -64,11 +68,11 @@ EOF
     fi
 fi
 
-add=() remove=()
+add=() remove=("$old_entry") drop_search=
 if [ "$uninstall" ]; then
-    remove=("${entries[@]}" "$search_entry")
+    remove+=("${entries[@]}" "$search_entry") drop_search=1
 elif [ "${SPOTLIGHT:-yes}" = no ]; then
-    add=("${entries[@]}") remove=("$search_entry")
+    add=("${entries[@]}") remove+=("$search_entry") drop_search=1
 else
     add=("${entries[@]}" "$search_entry")
 fi
@@ -76,9 +80,16 @@ fi
 # Spotlight stays in memory; stop the old copy before replacing it.
 if [ -x "$search" ]; then "$search" --quit || true; fi
 if [ "$uninstall" ]; then rm -f -- "$bin" "$parts/kwin.py"; fi
-if [ "${#remove[@]}" -gt 0 ]; then
+if [ "$drop_search" ]; then
     rm -f -- "$search" "$parts/spotlight.qml" "$login"
     rmdir -- "$parts" 2>/dev/null || true
+fi
+rm -f -- "$HOME/.local/bin/$old" "$data/$old/kwin.py" "$data/$old/spotlight.qml" "$config/autostart/$old-spotlight.desktop"
+rmdir -- "$data/$old" 2>/dev/null || true
+if [ -z "$uninstall" ] && [ -e "$config/$old/$old.conf" ] && [ ! -e "$config/macish/macish.conf" ]; then
+    mkdir -p "$config/macish"
+    mv -- "$config/$old/$old.conf" "$config/macish/macish.conf"
+    rmdir -- "$config/$old" 2>/dev/null || true
 fi
 
 # On Wayland, KWin itself handles the shortcuts, and it can't be stopped to edit its file.
@@ -95,7 +106,7 @@ desktop_file() {    # name, command, icon
 for e in "${remove[@]}"; do rm -f -- "$apps/${e%%|*}.desktop"; done
 if [ "${#add[@]}" -gt 0 ]; then
     mkdir -p "${bin%/*}" "$apps" "$parts" "${serials%/*}"
-    install -m755 area-screenshot "$bin"
+    install -m755 macish "$bin"
     install -m644 kwin.py "$parts/kwin.py"
 fi
 for e in "${add[@]}"; do

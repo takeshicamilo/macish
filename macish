@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 """macOS-style screenshots and screen recording for KDE Plasma.
 
-Usage: area-screenshot [--full] [--clipboard]
-       area-screenshot --toolbar      (again while recording: stop)
+Usage: macish [--full] [--clipboard]
+       macish --toolbar      (again while recording: stop)
 
 Area mode: drag a box and release. While dragging, hold Space to move the box,
 Shift to lock one direction, Alt to resize from the center. Press Space before
@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QPushButton, Q
                                QToolButton, QVBoxLayout, QLabel, QWidget)
 if WAYLAND:
     here = os.path.dirname(os.path.realpath(__file__))
-    sys.path += [here, os.path.join(here, "../share/area-screenshot")]
+    sys.path += [here, os.path.join(here, "../share/macish")]
     sys.dont_write_bytecode = True
     import kwin
 Unsupported = kwin.Unsupported if WAYLAND else ()
@@ -39,8 +39,8 @@ THUMB_SECONDS = 5
 OPEN_SECONDS = 5        # on Wayland, Qt first asks KWin to let the opened app come to the front
 DROP_SECONDS = 30       # the receiving app fetches a dropped picture from us after the drop
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-SOCKET = os.path.join(RUNTIME, "area-screenshot.sock")
-REC_SOCKET = os.path.join(RUNTIME, "area-screenshot-rec.sock")
+SOCKET = os.path.join(RUNTIME, "macish.sock")
+REC_SOCKET = os.path.join(RUNTIME, "macish-rec.sock")
 FPS = 60
 SOUND = "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga"
 FLOATING = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -626,7 +626,7 @@ class Thumbnail(QWidget):
     def file(self):
         """Clipboard pictures get a file only when one is needed; it is gone after logout."""
         if not self.path:
-            folder = os.path.join(RUNTIME, "area-screenshot")
+            folder = os.path.join(RUNTIME, "macish")
             os.makedirs(folder, mode=0o700, exist_ok=True)
             self.path = save(self.img, folder)
         return self.path
@@ -867,7 +867,7 @@ class Toolbar(FullScreen):
         super().__init__(main)
         self.done, self.backdrop, self.windows, self.window = done, backdrop, self.local(windows), None
         self.here = main.geometry().translated(-self.origin)
-        self.config = QSettings("area-screenshot", "area-screenshot")
+        self.config = QSettings("macish", "macish")
         self.choice = {}
         for key, _, values in OPTIONS:
             v = str(self.config.value(key, values[0][0]))
@@ -1389,7 +1389,7 @@ def main():
     toolbar = "--toolbar" in sys.argv
     if toolbar and poke(REC_SOCKET):
         return 0            # a recording was running: that stopped it
-    lock = QLockFile(os.path.join(RUNTIME, "area-screenshot.lock"))
+    lock = QLockFile(os.path.join(RUNTIME, "macish.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
         return 0            # selection already on screen
