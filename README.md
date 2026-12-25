@@ -1,9 +1,12 @@
 # area-screenshot
 
-macOS-style screenshots for KDE Plasma on X11. Press a shortcut, drag a box, and
-a small thumbnail slides into the corner. No menus, toolbar or tray icon.
+macOS-style screenshots, screen recording and Spotlight search for KDE Plasma on
+X11. Press a shortcut, drag a box, and a small thumbnail slides into the corner.
 
 ![Dragging a box takes a screenshot and a thumbnail slides in; then Space picks a whole window](images/demo.gif)
+
+**[Installation guide](INSTALL.md)** · works up to Plasma 6.7, the last version
+with X11
 
 ## Shortcuts
 
@@ -16,8 +19,11 @@ and **Command ⌘** on a Mac keyboard; KDE calls it Meta.
 | Area, copied to the clipboard | **Win + Ctrl + Shift + 4** | **Win + Shift + S** or **PrtSc** |
 | Whole screen, saved to the Desktop | **Win + Shift + 3** | **Win + PrtSc** |
 | Whole screen, copied to the clipboard | **Win + Ctrl + Shift + 3** | |
+| Toolbar with screen recording | **Win + Shift + 5** | **Win + Shift + R** |
+| Spotlight search | **Win + Space** | **Alt + Space** |
 
-If you have Spectacle, the Windows-style keys open this tool instead of it.
+These keys open this tool even if Spectacle or KRunner uses them too. KRunner is
+still on **Alt + F2**.
 
 ### Selecting an area
 
@@ -52,32 +58,57 @@ It stays for five seconds, or as long as the mouse is over it.
 The picture is already saved when the thumbnail appears, so dismissing it never
 loses anything.
 
-## Requirements
+## Recording the screen
 
-- KDE Plasma 6 on **X11** (Wayland is not supported)
-- Python 3 and PySide6 (Arch: `sudo pacman -S pyside6`)
+![The toolbar opens, Record is pressed, and the finished video slides in as a thumbnail](images/recording.gif)
+
+Press **Win + Shift + 5** for the toolbar. From left to right it captures the
+whole screen, a window or an area, and records the whole screen or an area.
+
+![The toolbar under a selected area with handles on its edges](images/toolbar.png)
+
+- Drag the handles to resize the area, or drag inside it to move it. The toolbar
+  remembers it for next time.
+- Press **Record** or **Enter** to start. A thin red frame marks the recorded area
+  and isn't in the video.
+- Press **Win + Shift + 5** again to stop, or click the red icon in the tray.
+- **Options** has a 5 or 10 second timer, sound from the microphone or the
+  computer, and hiding the mouse pointer.
+
+Videos are saved to the Desktop as MP4, at 60 frames per second. An NVIDIA card
+does the encoding if there is one.
+
+## Spotlight
+
+![Searching for "mus" lists music players, sound settings and the Music folder](images/spotlight.png)
+
+Press **Win + Space** and type. It finds apps, files, folders, settings and open
+windows, and it does sums. It uses the same search engine as KRunner.
+
+| Key | Action |
+|---|---|
+| **Enter** | Open the selected result |
+| **↑ ↓** or **Tab** | Choose another result |
+| **Ctrl + Enter** | Show the file in the file manager |
+| **Ctrl + C** | Copy the result, such as the answer to a sum |
+| **Esc** | Clear the text, then close |
+
+It stays in memory to open quickly, using about 85 MB.
 
 ## Install
 
+You need KDE Plasma 6.0 to 6.7 on **X11**, PySide6, ffmpeg for recording, and
+Milou for Spotlight. On Arch:
+
 ```sh
+sudo pacman -S --needed git pyside6 ffmpeg milou
 git clone https://github.com/takeshicamilo/area-screenshot.git
 cd area-screenshot
 ./install.sh
 ```
 
-It copies the script to `~/.local/bin` and sets up the shortcuts. Run it again
-after `git pull` to update.
-
-The default keys assume a US keyboard layout, where KDE sees Shift+3 as `#` and
-Shift+4 as `$`. You can change them in System Settings → Shortcuts, or when
-installing:
-
-```sh
-WINDOWS_KEYS=no ./install.sh            # only the macOS-style keys
-AREA_KEY='Meta+F4, F9' ./install.sh     # your own; also AREA_CLIP_KEY, FULL_KEY, FULL_CLIP_KEY
-```
-
-To remove everything: `./install.sh --uninstall`
+The [installation guide](INSTALL.md) covers Fedora, Debian and Ubuntu, choosing
+your own keys, updating, uninstalling and troubleshooting.
 
 ## Optional: Mac keys everywhere
 
@@ -88,7 +119,7 @@ app, using [keyd](https://github.com/rvaiya/keyd):
 |---|---|
 | **⌘ C, V, X, Z, A, S, F, T, W…** | Copy, paste, cut, undo, select all, save, find, new tab, close tab… |
 | **⌘ Q** / **⌘ M** or **⌘ H** | Close the window / minimize it |
-| **⌘ Space** / **⌘ Tab** / **⌘ `` ` ``** | Search / switch apps / switch windows of one app |
+| **⌘ Space** / **⌘ Tab** / **⌘ `` ` ``** | Spotlight / switch apps / switch windows of one app |
 | **⌘ ←  →  ↑  ↓** | Start or end of the line, top or bottom of the document |
 | **⌥ ←  →** / **⌥ Backspace** | Move by word / delete a word (⌥ is Alt) |
 | **⌘ Backspace** | Delete to the start of the line |
@@ -113,8 +144,8 @@ With Mac keys on, **Win + Shift + S** is Save As, like on a Mac. Use **PrtSc** o
 ## Other X11 desktops
 
 The script itself doesn't depend on KDE. Bind `area-screenshot` to any key you
-like, with `--full` for the whole screen and `--clipboard` to copy. This is
-untested outside KDE.
+like, with `--full` for the whole screen, `--clipboard` to copy, or `--toolbar`.
+This is untested outside KDE.
 
 ## License
 
