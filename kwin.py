@@ -2,7 +2,7 @@
 import ctypes, json, os, socket, struct
 
 import shiboken6
-from PySide6.QtCore import SLOT, ClassInfo, QEventLoop, QObject, QRect, QTimer, Slot
+from PySide6.QtCore import SIGNAL, SLOT, ClassInfo, QEventLoop, QObject, QRect, QTimer, Slot
 from PySide6.QtDBus import QDBusConnection, QDBusError, QDBusMessage, QDBusUnixFileDescriptor
 from PySide6.QtGui import QGuiApplication, QImage, QPixmap
 
@@ -37,11 +37,12 @@ def _pointer(obj):
     return ctypes.c_void_p(shiboken6.getCppPointer(obj)[0])
 
 
-def layer(window, anchors=0, margins=(0, 0, 0, 0), keyboard=0, over_panels=True):
+def layer(window, anchors=0, margins=(0, 0, 0, 0), keyboard=0, over_panels=True, reserve=0, panel=False):
     """Pin a window that isn't shown yet to the screen, above the others.
 
     LayerShellQt has no Python bindings, so its C++ functions are called directly.
     margins: left, top, right, bottom. keyboard: 0 never, 1 always, 2 when clicked or opened.
+    reserve: how much of the screen maximized windows leave free. panel: stay below full-screen windows.
     """
     try:
         lib = ctypes.CDLL("libLayerShellQtInterface.so.6")
@@ -54,12 +55,40 @@ def layer(window, anchors=0, margins=(0, 0, 0, 0), keyboard=0, over_panels=True)
         return f(*args)
 
     surface = ctypes.c_void_p(call("3getEP7QWindow", _pointer(window), result=ctypes.c_void_p))
-    call("8setScopeERK7QString", surface, _text("utility"))         # the kind KWin shows and hides without animation
-    call("8setLayerENS0_5LayerE", surface, 3)
+    call("8setScopeERK7QString", surface, _text("dock" if panel else "utility"))   # KWin shows and hides these without animation
+    call("8setLayerENS0_5LayerE", surface, 2 if panel else 3)
     call("10setAnchorsE6QFlagsINS0_6AnchorEE", surface, anchors)
     call("10setMarginsERK8QMargins", surface, (ctypes.c_int * 4)(*margins))
-    call("16setExclusiveZoneEi", surface, -1 if over_panels else 0)
+    call("16setExclusiveZoneEi", surface, -1 if over_panels else reserve)
     call("24setKeyboardInteractivityENS0_21KeyboardInteractivityE", surface, keyboard)
+
+
+def reserve(window, size):
+    """Change how much of the screen maximized windows leave free, while the window is shown."""
+    lib = ctypes.CDLL("libLayerShellQtInterface.so.6")
+    get = lib["_ZN12LayerShellQt6Window3getEP7QWindow"]
+    get.restype = ctypes.c_void_p
+    lib["_ZN12LayerShellQt6Window16setExclusiveZoneEi"](ctypes.c_void_p(get(_pointer(window))), size)
+
+
+def activation_token(window, then):
+    """Ask KWin for the pass that lets a program started by a click come to the front. Calls then(token)."""
+    try:
+        lib = ctypes.CDLL("libKF6WindowSystem.so.6")
+        me, serial = lib["_ZN14KWaylandExtras4selfEv"], lib["_ZN14KWaylandExtras15lastInputSerialEP7QWindow"]
+        ask_for = lib["_ZN14KWaylandExtras25requestXdgActivationTokenEP7QWindowjRK7QString"]
+    except (OSError, AttributeError):
+        return then("")
+    me.restype, serial.restype = ctypes.c_void_p, ctypes.c_uint32
+    extras, number, waiting = shiboken6.wrapInstance(me(), QObject), serial(_pointer(window)), [then]
+
+    def finish(got, token):
+        if waiting and got in (number, -1):
+            waiting.pop()(token)
+
+    QObject.connect(extras, SIGNAL("xdgActivationTokenArrived(int,QString)"), finish)
+    QTimer.singleShot(1000, lambda: finish(-1, ""))
+    ask_for(_pointer(window), ctypes.c_uint32(number), _text(""))
 
 
 def can_blur():
